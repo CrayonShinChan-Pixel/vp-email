@@ -44,15 +44,27 @@ export interface CreateExternalReq {
   imap_host: string; imap_port: number; imap_ssl: boolean;
   smtp_host: string; smtp_port: number; smtp_security: string;
 }
+export interface AuthUser { username: string }
 export interface VerifyItem {
   type: string; host: string; expected: string; found: string[]; ok: boolean; note: string;
+}
+
+// 任意请求 401（session 过期/未登录）时通知页面回登录页；登录接口本身的 401 是密码错误，不触发。
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(`${API_BASE}${path}`, {
     headers: { "Content-Type": "application/json" },
+    // 跨源（前端 :3000 → 后端 :8787）也要带 session cookie；同源部署同样适用
+    credentials: "include",
     ...init,
   });
+  if (r.status === 401 && path !== "/api/auth/login") {
+    unauthorizedHandler?.();
+  }
   if (!r.ok) {
     let msg = `${r.status} ${path}`;
     try {
@@ -65,6 +77,14 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  me: () => req<AuthUser>("/api/auth/me"),
+  login: (username: string, password: string) =>
+    req<AuthUser>("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST", body: "{}" }),
+  changePassword: (old_password: string, new_password: string) =>
+    req<{ ok: boolean }>("/api/auth/change-password", {
+      method: "POST", body: JSON.stringify({ old_password, new_password }),
+    }),
   folders: (accountId?: string) =>
     req<FolderInfo[]>(`/api/folders${accountId ? `?account_id=${accountId}` : ""}`),
   labels: (accountId?: string) =>

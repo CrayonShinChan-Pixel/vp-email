@@ -33,7 +33,7 @@
 ```bash
 # 1. 后端（API http://127.0.0.1:8787，SMTP 入站默认 25 端口，数据库 backend/mail.db）
 cd backend
-MAIL_HOSTNAME=mail.yourdomain.com cargo run --release
+ADMIN_USERNAME=admin ADMIN_PASSWORD=<强密码> MAIL_HOSTNAME=mail.yourdomain.com cargo run --release
 
 # 2. 前端（新开终端，默认 http://localhost:3000）
 cd frontend
@@ -62,6 +62,32 @@ pnpm dev
 | `MICROSOFT_TENANT` | `common` | Microsoft 租户（common=多租户+个人账户） |
 | `OAUTH_REDIRECT_BASE` | `http://127.0.0.1:8787` | OAuth 回调地址前缀，回调为 `{前缀}/api/oauth/{google\|microsoft}/callback`，部署时设为后端公网地址 |
 | `OAUTH_FRONTEND_BASE` | `http://127.0.0.1:3000` | OAuth 完成后跳回的前端地址 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / `admin` | **首次启动**初始化系统管理员账号用（见「系统登录」）；未设置时用默认 `admin/admin` 并在日志警告，生产必须设置 |
+
+## 系统登录
+
+整个系统有自己的管理员登录（替代 Basic Auth），未登录时前端只显示登录页，后端所有
+`/api/*` 返回 401（例外：`POST /api/auth/login` 和 OAuth 回调
+`/api/oauth/*/callback`，回调靠 state 防 CSRF；SMTP 入站不受影响，照常收信）。
+
+- **首次启动初始化**：数据库里还没有管理员时，用环境变量
+  `ADMIN_USERNAME` / `ADMIN_PASSWORD` 创建管理员（密码 argon2 哈希存 SQLite
+  `admin_users` 表）。**未设置时默认 `admin/admin`** 并在启动日志里警告，方便本地
+  开发；**生产部署必须在首次启动前设置这两个环境变量**，或首次登录后立刻在
+  设置里改密码。
+- **已存在管理员时不覆盖**：之后改环境变量重启不会重置密码（防误覆盖）。改密码走
+  界面设置弹窗「系统登录」→ 旧密码 + 新密码（至少 6 位），改完其他设备的登录
+  自动失效，当前设备保持登录。忘记密码只能直接改数据库 `admin_users` 表
+  （删掉该行后重启，会按环境变量/默认值重新初始化）。
+- **Session**：登录成功发随机 token 的 cookie `mail_session`
+  （`HttpOnly; SameSite=Lax; Path=/`，7 天过期），服务端 `sessions` 表只存
+  token 的 SHA-256；退出登录删服务端 session 并清 cookie。前端所有请求带
+  `credentials: include`，任意请求 401 自动回登录页。本地前端 `:3000` 跨源调
+  后端 `:8787` 靠后端 CORS 带凭据反射具体 Origin；部署时同源经 nginx 反代也
+  正常（cookie Path=/）。
+- **HTTPS 提醒**：当前是 http 部署，cookie 没设 `Secure`；**上 HTTPS 后应在
+  后端 `session_cookie_header` 里给 cookie 加上 `; Secure`**，避免明文链路泄露
+  session。
 
 ## 使用流程（真邮箱）
 
@@ -82,6 +108,7 @@ pnpm dev
 
 ## 功能
 
+- 系统登录：管理员账号（首次启动环境变量初始化，默认 admin/admin）、session cookie、改密码、退出登录
 - 域名管理：添加/删除、DKIM 密钥自动生成、DNS 记录清单一键复制、验证解析（真实查询）
 - 账号管理：域名下创建/删除邮箱账号，argon2 密码哈希；账号切换，邮件按账号隔离
 - 真收信：SMTP 入站，MIME 解析（主题/发件人/纯文本+HTML/附件元信息）
@@ -97,9 +124,16 @@ pnpm dev
 
 ## API
 
+除 `POST /api/auth/login` 与 OAuth 回调外，所有接口都要求登录 session cookie，
+未登录返回 401 `{"error":"未登录"}`。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康检查 |
+| POST | `/api/auth/login` | 管理员登录 `{username,password}`，成功发 session cookie；失败 401（不区分账号不存在/密码错） |
+| POST | `/api/auth/logout` | 退出登录：删服务端 session、清 cookie |
+| GET | `/api/auth/me` | 当前登录管理员 `{username}`，未登录 401 |
+| POST | `/api/auth/change-password` | 改管理员密码 `{old_password,new_password}`（新密码至少 6 位；旧密码错返回 400；其他 session 失效） |
+| GET | `/api/health` | 健康检查（需登录） |
 | GET/POST | `/api/domains` | 域名列表（含 DNS 记录清单）/ 添加域名 `{name}` |
 | DELETE | `/api/domains/{id}` | 删除域名（域名下有账号时拒绝） |
 | POST | `/api/domains/{id}/verify` | 实际查 DNS，逐条返回期望/查到/是否生效 |

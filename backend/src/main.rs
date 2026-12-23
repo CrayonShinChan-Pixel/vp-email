@@ -1,13 +1,15 @@
 //! 冰美式邮箱系统后端：REST API + SMTP 入站收信 + 直连 MX 发信（DKIM 签名）。
 //! 域名/账号自助管理，SQLite 存储。IMAP 未实现（见 README）。
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use argon2::PasswordHasher;
+use argon2::{PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::Utc;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 type Db = Arc<Mutex<Connection>>;
 type ApiErr = (StatusCode, Json<serde_json::Value>);
@@ -116,6 +118,10 @@ struct PatchReq { is_read: Option<bool>, is_starred: Option<bool>, folder: Optio
 struct CreateDomainReq { name: String }
 #[derive(Deserialize)]
 struct CreateAccountReq { domain_id: String, local_part: String, password: String }
+#[derive(Deserialize)]
+struct LoginReq { username: String, password: String }
+#[derive(Deserialize)]
+struct ChangePasswordReq { old_password: String, new_password: String }
 
 const COLS: &str = "id,account_id,folder,from_name,from_addr,to_addr,subject,body,html_body,attachments,snippet,is_read,is_starred,labels,delivery_status,delivery_error,created_at";
 fn row_to_email(r: &rusqlite::Row) -> rusqlite::Result<Email> {
@@ -198,6 +204,14 @@ fn init_db(conn: &Connection) {
             conn.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {col} {def}")).unwrap();
         }
     }
+    // 系统登录：管理员账号（argon2 哈希）+ 服务端 session（只存 token 的 SHA-256）
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS admin_users(
+            username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, created_at TEXT);
+         CREATE TABLE IF NOT EXISTS sessions(
+            token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
+            expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);",
+    ).unwrap();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS oauth_states(
             state TEXT PRIMARY KEY, provider TEXT NOT NULL,
@@ -243,6 +257,180 @@ fn init_db(conn: &Connection) {
             delivery_error: String::new(), created_at: ts.into(),
         };
         insert_email(conn, &e);
+    }
+}
+
+
+// ---------- 系统登录（管理员账号 + session cookie） ----------
+// 首次启动（admin_users 为空）用 ADMIN_USERNAME / ADMIN_PASSWORD 初始化管理员；
+// 未设置时用 admin/admin 并在日志警告（方便本地，生产必须设置环境变量）。
+// 已存在管理员时不覆盖，重启不会重置密码；改密码走 /api/auth/change-password。
+const SESSION_COOKIE: &str = "mail_session";
+const SESSION_TTL_SECS: i64 = 7 * 24 * 3600; // 7 天
+
+fn hash_password(password: &str) -> Result<String, String> {
+    let salt = argon2::password_hash::SaltString::generate(&mut rand::rngs::OsRng);
+    argon2::Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("密码哈希失败: {e}"))
+}
+fn verify_password(hash: &str, password: &str) -> bool {
+    match PasswordHash::new(hash) {
+        Ok(parsed) => argon2::Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok(),
+        Err(_) => false,
+    }
+}
+fn init_admin(conn: &Connection) {
+    // 顺手清掉过期 session
+    conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![Utc::now().timestamp()]).ok();
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM admin_users", [], |r| r.get(0)).unwrap_or(0);
+    if count > 0 { return; } // 已有管理员：不覆盖（改环境变量重启也不会重置密码）
+    let username = std::env::var("ADMIN_USERNAME").ok()
+        .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let password = std::env::var("ADMIN_PASSWORD").ok().filter(|v| !v.is_empty());
+    if username.is_none() || password.is_none() {
+        eprintln!("[警告] 未设置 ADMIN_USERNAME / ADMIN_PASSWORD，管理员初始化为默认 admin/admin；生产环境必须设置这两个环境变量（或登录后立即改密码）！");
+    }
+    let username = username.unwrap_or_else(|| "admin".into());
+    let password = password.unwrap_or_else(|| "admin".into());
+    match hash_password(&password) {
+        Ok(hash) => {
+            conn.execute(
+                "INSERT INTO admin_users(username,password_hash,created_at) VALUES(?1,?2,?3)",
+                params![username, hash, Utc::now().to_rfc3339()],
+            ).unwrap();
+            println!("管理员账号已初始化: {username}");
+        }
+        Err(e) => eprintln!("[错误] 管理员初始化失败: {e}"),
+    }
+}
+fn session_token_from(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(&format!("{SESSION_COOKIE}=")) {
+            if !v.is_empty() { return Some(v.to_string()); }
+        }
+    }
+    None
+}
+fn token_hash(token: &str) -> String {
+    // 数据库只存 token 的 SHA-256，库泄露也不能直接冒充 session
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+/// 校验 session cookie，返回登录用户名；过期 session 顺手删除。
+fn session_username(db: &Db, headers: &HeaderMap) -> Option<String> {
+    let token = session_token_from(headers)?;
+    let hash = token_hash(&token);
+    let conn = db.lock().unwrap();
+    let row: Option<(String, i64)> = conn.query_row(
+        "SELECT username,expires_at FROM sessions WHERE token_hash=?1",
+        params![hash], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    match row {
+        Some((username, expires_at)) if expires_at > Utc::now().timestamp() => Some(username),
+        Some(_) => {
+            conn.execute("DELETE FROM sessions WHERE token_hash=?1", params![hash]).ok();
+            None
+        }
+        None => None,
+    }
+}
+fn session_cookie_header(value: &str, max_age: i64) -> HeaderValue {
+    // 不设 Secure：当前是 http 部署；上 HTTPS 后应加上 ; Secure（见 README）
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+    )).unwrap()
+}
+async fn auth_login(State(db): State<Db>, Json(req): Json<LoginReq>) -> Response {
+    let username = req.username.trim().to_string();
+    let stored: Option<String> = {
+        let conn = db.lock().unwrap();
+        conn.query_row(
+            "SELECT password_hash FROM admin_users WHERE username=?1",
+            params![username], |r| r.get(0)).ok()
+    };
+    // 账号不存在时也对假哈希做一次 argon2 校验，失败响应不泄露账号是否存在
+    static DUMMY_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let dummy = DUMMY_HASH.get_or_init(|| hash_password("dummy-password-for-timing").unwrap_or_default());
+    let ok = verify_password(stored.as_deref().unwrap_or(dummy), &req.password) && stored.is_some();
+    if !ok {
+        return err(StatusCode::UNAUTHORIZED, "用户名或密码不正确").into_response();
+    }
+    let token = random_token();
+    let now = Utc::now().timestamp();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now]).ok();
+        conn.execute(
+            "INSERT INTO sessions(token_hash,username,expires_at,created_at) VALUES(?1,?2,?3,?4)",
+            params![token_hash(&token), username, now + SESSION_TTL_SECS, now],
+        ).unwrap();
+    }
+    let mut resp = Json(serde_json::json!({"username": username})).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, session_cookie_header(&token, SESSION_TTL_SECS));
+    resp
+}
+async fn auth_logout(State(db): State<Db>, headers: HeaderMap) -> Response {
+    if let Some(token) = session_token_from(&headers) {
+        let conn = db.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE token_hash=?1", params![token_hash(&token)]).ok();
+    }
+    let mut resp = Json(serde_json::json!({"ok": true})).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, session_cookie_header("", 0));
+    resp
+}
+async fn auth_me(State(db): State<Db>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiErr> {
+    match session_username(&db, &headers) {
+        Some(username) => Ok(Json(serde_json::json!({"username": username}))),
+        None => Err(err(StatusCode::UNAUTHORIZED, "未登录")),
+    }
+}
+async fn auth_change_password(
+    State(db): State<Db>, headers: HeaderMap, Json(req): Json<ChangePasswordReq>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let username = session_username(&db, &headers)
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
+    if req.new_password.len() < 6 {
+        return Err(err(StatusCode::BAD_REQUEST, "新密码至少 6 位"));
+    }
+    let stored: Option<String> = {
+        let conn = db.lock().unwrap();
+        conn.query_row(
+            "SELECT password_hash FROM admin_users WHERE username=?1",
+            params![username], |r| r.get(0)).ok()
+    };
+    // 旧密码错误用 400 而不是 401，避免前端把「改密码输错」误判为 session 失效跳回登录页
+    if !stored.as_deref().map(|h| verify_password(h, &req.old_password)).unwrap_or(false) {
+        return Err(err(StatusCode::BAD_REQUEST, "旧密码不正确"));
+    }
+    let hash = hash_password(&req.new_password)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let conn = db.lock().unwrap();
+    conn.execute("UPDATE admin_users SET password_hash=?1 WHERE username=?2",
+        params![hash, username]).unwrap();
+    // 使其他 session 失效，保留当前 session
+    if let Some(token) = session_token_from(&headers) {
+        conn.execute("DELETE FROM sessions WHERE username=?1 AND token_hash<>?2",
+            params![username, token_hash(&token)]).ok();
+    }
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+/// 鉴权中间件：所有 /api/* 都要求有效 session cookie，
+/// 例外只有 POST /api/auth/login 和 OAuth 回调 /api/oauth/*/callback
+/// （回调由 Google/Microsoft 跳转回来，没有 cookie，靠 state 防 CSRF）。
+/// SMTP 入站是独立 TCP 服务，不受影响。
+async fn require_auth(State(db): State<Db>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let exempt = (req.method() == Method::POST && path == "/api/auth/login")
+        || (path.starts_with("/api/oauth/") && path.ends_with("/callback"));
+    if !path.starts_with("/api/") || exempt {
+        return next.run(req).await;
+    }
+    if session_username(&db, req.headers()).is_some() {
+        next.run(req).await
+    } else {
+        err(StatusCode::UNAUTHORIZED, "未登录").into_response()
     }
 }
 
@@ -2156,11 +2344,22 @@ async fn main() {
     let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "mail.db".into());
     let conn = Connection::open(&db_path).expect("open sqlite");
     init_db(&conn);
+    init_admin(&conn);
     let db: Db = Arc::new(Mutex::new(conn));
     // SMTP 入站与 API 同进程
     tokio::spawn(run_smtp_server(db.clone()));
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    // 带凭据的 CORS：本地前端 :3000 跨源调后端 :8787 时 fetch 带 cookie，
+    // 必须 allow_credentials + 反射具体 Origin（不能用 *）；同源部署（nginx）不受影响。
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true);
     let app = Router::new()
+        .route("/api/auth/login", axum::routing::post(auth_login))
+        .route("/api/auth/logout", axum::routing::post(auth_logout))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/change-password", axum::routing::post(auth_change_password))
         .route("/api/health", get(health))
         .route("/api/domains", get(list_domains).post(create_domain))
         .route("/api/domains/{id}", axum::routing::delete(delete_domain))
@@ -2176,6 +2375,7 @@ async fn main() {
         .route("/api/emails/{id}", get(get_email).patch(patch_email).delete(delete_email))
         .route("/api/folders", get(folders))
         .route("/api/labels", get(labels))
+        .layer(middleware::from_fn_with_state(db.clone(), require_auth))
         .layer(cors)
         .with_state(db);
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787);

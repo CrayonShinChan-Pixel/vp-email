@@ -1,7 +1,7 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
-import { Archive, ArchiveRestore, Check, ChevronDown, ChevronLeft, ArrowLeft, Clock, Copy, File, Globe, Inbox, Mail, MailOpen, Menu, Moon, MoreHorizontal, Paperclip, PenLine, Plus, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronLeft, ArrowLeft, Clock, Copy, File, Globe, Inbox, Mail, MailOpen, Menu, Moon, MoreHorizontal, Paperclip, PenLine, Plus, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2, X, LogOut, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -12,7 +12,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { api, type Account, type Domain, type Email, type FolderInfo, type LabelInfo, type OAuthStatus, type VerifyItem } from "@/lib/api";
+import { api, setUnauthorizedHandler, type Account, type Domain, type Email, type FolderInfo, type LabelInfo, type OAuthStatus, type VerifyItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const ICONS: Record<string, React.ReactNode> = {
@@ -70,15 +70,23 @@ export default function MailPage(){
   const [oauthStatus,setOauthStatus]=useState<OAuthStatus|null>(null);
   const [oauthBusy,setOauthBusy]=useState("");
   const currentAccount=accounts.find(a=>a.id===accountId);
+  // 系统登录：undefined=正在确认登录状态，null=未登录（显示登录页），string=已登录管理员用户名
+  const [authUser,setAuthUser]=useState<string|null|undefined>(undefined);
+  const [loginForm,setLoginForm]=useState({username:"",password:""});
+  const [loginError,setLoginError]=useState("");
+  const [loginBusy,setLoginBusy]=useState(false);
+  const [pwForm,setPwForm]=useState({old_password:"",new_password:""});
+  const [pwBusy,setPwBusy]=useState(false);
+  const oauthHandled=useRef(false);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
   const refreshMeta=useCallback(async()=>{try{const[f,l,acc,dom]=await Promise.all([api.folders(accountId||undefined),api.labels(accountId||undefined),api.accounts(),api.domains()]);setFolders(f);setLabels(l);setAccounts(acc);setDomains(dom);setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}},[accountId]);
   const load=useCallback(async()=>{setLoading(true);try{setEmails(await api.emails({account_id:accountId||undefined,folder:view.type==="folder"&&view.key!=="starred"?view.key:undefined,starred:view.key==="starred",label:view.type==="label"?view.key:undefined,unread:tab==="unread",q:query||undefined}));setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}setLoading(false);},[view,tab,query,accountId]);
-  useEffect(()=>{refreshMeta();},[refreshMeta]);
+  useEffect(()=>{if(authUser)refreshMeta();},[refreshMeta,authUser]);
   useEffect(()=>{if(!accountId&&accounts.length>0){setAccountId((accounts.find(a=>!a.is_demo)??accounts[0]).id);}},[accounts,accountId]);
-  useEffect(()=>{const t=setTimeout(load,query?300:0);return()=>clearTimeout(t);},[load,query]);
+  useEffect(()=>{if(!authUser)return;const t=setTimeout(load,query?300:0);return()=>clearTimeout(t);},[load,query,authUser]);
   useEffect(()=>{if(settingsOpen){api.oauthStatus().then(setOauthStatus).catch(()=>setOauthStatus(null));}},[settingsOpen]);
-  useEffect(()=>{const params=new URLSearchParams(window.location.search);const oauth=params.get("oauth");if(!oauth)return;
+  useEffect(()=>{if(!authUser||oauthHandled.current)return;oauthHandled.current=true;const params=new URLSearchParams(window.location.search);const oauth=params.get("oauth");if(!oauth)return;
     if(oauth==="success"){const address=params.get("address")??"";const inserted=params.get("inserted");const message=params.get("message");
       setSettingsMsg(message??`OAuth 登录成功，${address} 已接入，同步了 ${inserted??"0"} 封新邮件。`);
       const accountIdParam=params.get("account_id");if(accountIdParam)setAccountId(accountIdParam);
@@ -87,7 +95,28 @@ export default function MailPage(){
     window.history.replaceState(null,"",window.location.pathname);
     refreshMeta();load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[authUser]);
+  useEffect(()=>{
+    setUnauthorizedHandler(()=>setAuthUser(null));
+    api.me().then(u=>setAuthUser(u.username)).catch(e=>{
+      setAuthUser(null);
+      if(e instanceof TypeError)setLoginError("连不上后端，请先启动 Rust 服务（见 README）");
+    });
+    return()=>setUnauthorizedHandler(null);
   },[]);
+  async function submitLogin(e:React.FormEvent){e.preventDefault();setLoginBusy(true);setLoginError("");
+    try{const u=await api.login(loginForm.username.trim(),loginForm.password);
+      setAuthUser(u.username);setLoginForm(f=>({...f,password:""}));
+    }catch(err){setLoginError(err instanceof TypeError?"连不上后端，请先启动 Rust 服务（见 README）":err instanceof Error?err.message:"登录失败");}
+    setLoginBusy(false);}
+  async function logout(){try{await api.logout();}catch{/* session 已失效也照样回登录页 */}
+    setAuthUser(null);setEmails([]);setSelected(null);setSettingsOpen(false);setDrawerOpen(false);}
+  async function changePassword(){setPwBusy(true);
+    try{await api.changePassword(pwForm.old_password,pwForm.new_password);
+      setPwForm({old_password:"",new_password:""});
+      setSettingsMsg("管理员密码已修改，其他设备的登录已失效。");
+    }catch(err){setSettingsMsg(err instanceof Error?err.message:"改密码失败");}
+    setPwBusy(false);}
   const labelMap=useMemo(()=>Object.fromEntries(labels.map(l=>[l.key,l])),[labels]);
   async function act(fn:()=>Promise<unknown>){await fn();await Promise.all([load(),refreshMeta()]);}
   async function openEmail(e:Email){setSelected(e);if(!e.is_read){const u=await api.patch(e.id,{is_read:true}).catch(()=>e);setSelected(u);setEmails(xs=>xs.map(x=>x.id===e.id?u:x));refreshMeta();}}
@@ -152,11 +181,44 @@ export default function MailPage(){
             </button>))}
         </>)}
       </ScrollArea>
+      <div className="flex items-center gap-2 border-t px-3 py-2.5">
+        {!isCollapsed&&<span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{authUser}</span>}
+        <Button variant="ghost" size={isCollapsed?"icon-sm":"sm"} aria-label="退出登录" onClick={logout}>
+          <LogOut className="size-4"/>{!isCollapsed&&"退出登录"}</Button>
+      </div>
       <button className={cn("items-center gap-1 border-t px-3 py-2.5 text-sm text-muted-foreground hover:bg-muted",mobile?"hidden":"flex")} onClick={()=>setCollapsed(!collapsed)}>
         <ChevronLeft className={cn("size-4 transition-transform",isCollapsed&&"rotate-180")}/>{!isCollapsed&&"收起导航栏"}
       </button>
     </>);};
 
+  if(authUser===undefined)return(
+    <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-background text-foreground">
+      <div className="flex size-12 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-6"/></div>
+      <p className="text-sm text-muted-foreground">正在确认登录状态…</p>
+    </div>);
+  if(authUser===null)return(
+    <div className="relative flex h-dvh w-full items-center justify-center bg-background px-4 text-foreground">
+      <Button variant="ghost" size="icon-sm" aria-label="切换主题" className="absolute top-3 right-3"
+        onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
+      <form onSubmit={submitLogin} className="w-full max-w-sm">
+        <div className="mb-6 flex flex-col items-center gap-2 text-center">
+          <div className="flex size-12 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-6"/></div>
+          <h1 className="text-xl font-semibold">冰美式</h1>
+          <p className="text-sm text-muted-foreground">登录邮箱系统</p>
+        </div>
+        <div className="space-y-3">
+          <label className="block text-xs text-muted-foreground">账号
+            <Input className="mt-1" placeholder="管理员账号" autoComplete="username" autoFocus
+              value={loginForm.username} onChange={e=>setLoginForm({...loginForm,username:e.target.value})}/></label>
+          <label className="block text-xs text-muted-foreground">密码
+            <Input className="mt-1" type="password" placeholder="密码" autoComplete="current-password"
+              value={loginForm.password} onChange={e=>setLoginForm({...loginForm,password:e.target.value})}/></label>
+          {loginError&&<p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{loginError}</p>}
+          <Button type="submit" className="h-9 w-full" disabled={loginBusy||!loginForm.username.trim()||!loginForm.password}>
+            {loginBusy?"登录中…":"登录"}</Button>
+        </div>
+      </form>
+    </div>);
   return(
   <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
     <aside className={cn("hidden shrink-0 flex-col border-r transition-all md:flex",collapsed?"w-16":"w-60")}>
@@ -275,6 +337,16 @@ export default function MailPage(){
         <DialogHeader><DialogTitle>域名、邮箱账号与外部邮箱</DialogTitle></DialogHeader>
         <div className="space-y-6">
           {settingsMsg&&<p className="rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
+          <section>
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
+            <p className="mb-2 text-xs text-muted-foreground">当前管理员：{authUser}。修改密码后，其他设备的登录会失效。</p>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input type="password" placeholder="旧密码" autoComplete="current-password" value={pwForm.old_password} onChange={e=>setPwForm({...pwForm,old_password:e.target.value})} className="flex-1"/>
+              <Input type="password" placeholder="新密码（至少 6 位）" autoComplete="new-password" value={pwForm.new_password} onChange={e=>setPwForm({...pwForm,new_password:e.target.value})} className="flex-1"/>
+              <Button onClick={changePassword} disabled={pwBusy||!pwForm.old_password||pwForm.new_password.length<6}>{pwBusy?"修改中…":"修改密码"}</Button>
+              <Button variant="outline" onClick={logout}><LogOut className="size-4"/>退出登录</Button>
+            </div>
+          </section>
           <section>
             <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Globe className="size-4"/>添加域名</h3>
             <div className="flex gap-2">
