@@ -23,3 +23,9 @@ argon2 = "0.5"
 # DNS 查询自写（TCP），无额外依赖
 # DNS over HTTPS 回退（TCP 53 不通时）
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+# 外部邮箱接入：IMAP/SMTP over TLS（自写协议客户端，见 imap_sync / smtp_submit）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+# 外部账号授权码加密存储（AES-256-GCM，密钥见 secret_key()）
+aes-gcm = "0.10"

@@ -5,3 +5,4 @@ target/
 *.db-journal
 .env.local
 .DS_Store
+.mail-secret

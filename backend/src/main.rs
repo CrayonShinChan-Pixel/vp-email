@@ -77,6 +77,16 @@ struct Account {
     address: String,
     is_demo: bool,
     created_at: String,
+    kind: String, // local|external
+    provider: String, // outlook|gmail|qq|163|custom|'' (本地)
+    imap_host: String,
+    imap_port: u16,
+    imap_ssl: bool,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_security: String, // ssl|starttls|none
+    last_sync_at: String,
+    last_sync_error: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -158,6 +168,25 @@ fn init_db(conn: &Connection) {
         ("attachments", "TEXT DEFAULT '[]'"), ("delivery_status", "TEXT DEFAULT 'received'"),
         ("delivery_error", "TEXT DEFAULT ''"),
     ] {
+        if !column_exists(conn, "emails", col) {
+            conn.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {col} {def}")).unwrap();
+        }
+    }
+    // 外部邮箱接入：accounts 扩展列 + emails 去重列
+    for (col, def) in [
+        ("kind", "TEXT NOT NULL DEFAULT 'local'"), ("provider", "TEXT NOT NULL DEFAULT ''"),
+        ("imap_host", "TEXT NOT NULL DEFAULT ''"), ("imap_port", "INTEGER NOT NULL DEFAULT 993"),
+        ("imap_ssl", "INTEGER NOT NULL DEFAULT 1"),
+        ("smtp_host", "TEXT NOT NULL DEFAULT ''"), ("smtp_port", "INTEGER NOT NULL DEFAULT 465"),
+        ("smtp_security", "TEXT NOT NULL DEFAULT 'ssl'"),
+        ("ext_username", "TEXT NOT NULL DEFAULT ''"), ("ext_password_enc", "TEXT NOT NULL DEFAULT ''"),
+        ("last_sync_at", "TEXT NOT NULL DEFAULT ''"), ("last_sync_error", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !column_exists(conn, "accounts", col) {
+            conn.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {col} {def}")).unwrap();
+        }
+    }
+    for (col, def) in [("message_id", "TEXT NOT NULL DEFAULT ''"), ("ext_uid", "TEXT NOT NULL DEFAULT ''")] {
         if !column_exists(conn, "emails", col) {
             conn.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {col} {def}")).unwrap();
         }
@@ -331,15 +360,25 @@ async fn verify_domain(State(db): State<Db>, Path(id): Path<String>) -> Result<J
 }
 
 // ---------- 账号 ----------
+const ACCOUNT_COLS: &str = "id,domain_id,address,is_demo,created_at,kind,provider,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,last_sync_at,last_sync_error";
 fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
     Ok(Account {
         id: r.get(0)?, domain_id: r.get(1)?, address: r.get(2)?,
         is_demo: r.get::<_, i64>(3)? != 0, created_at: r.get(4)?,
+        kind: r.get(5)?, provider: r.get(6)?, imap_host: r.get(7)?,
+        imap_port: r.get::<_, i64>(8)? as u16, imap_ssl: r.get::<_, i64>(9)? != 0,
+        smtp_host: r.get(10)?, smtp_port: r.get::<_, i64>(11)? as u16,
+        smtp_security: r.get(12)?, last_sync_at: r.get(13)?, last_sync_error: r.get(14)?,
     })
+}
+fn local_account(id: String, domain_id: Option<String>, address: String, created_at: String) -> Account {
+    Account { id, domain_id, address, is_demo: false, created_at, kind: "local".into(), provider: String::new(),
+        imap_host: String::new(), imap_port: 993, imap_ssl: true, smtp_host: String::new(), smtp_port: 465,
+        smtp_security: "ssl".into(), last_sync_at: String::new(), last_sync_error: String::new() }
 }
 async fn list_accounts(State(db): State<Db>) -> Json<Vec<Account>> {
     let conn = db.lock().unwrap();
-    let mut stmt = conn.prepare("SELECT id,domain_id,address,is_demo,created_at FROM accounts ORDER BY is_demo, created_at").unwrap();
+    let mut stmt = conn.prepare(&format!("SELECT {ACCOUNT_COLS} FROM accounts ORDER BY is_demo, created_at")).unwrap();
     let rows = stmt.query_map([], row_to_account).unwrap();
     Json(rows.filter_map(|r| r.ok()).collect())
 }
@@ -374,7 +413,7 @@ async fn create_account(State(db): State<Db>, Json(req): Json<CreateAccountReq>)
             params![id, req.domain_id, address, hash, now],
         ).map_err(|_| err(StatusCode::CONFLICT, "该邮箱账号已存在"))?;
     }
-    Ok(Json(Account { id, domain_id: Some(req.domain_id), address, is_demo: false, created_at: now }))
+    Ok(Json(local_account(id, Some(req.domain_id), address, now)))
 }
 async fn delete_account(State(db): State<Db>, Path(id): Path<String>) -> Result<StatusCode, ApiErr> {
     let conn = db.lock().unwrap();
@@ -781,7 +820,7 @@ fn build_message(msg: &Outgoing) -> Result<String, String> {
     out.push_str(&body_b64);
     Ok(out)
 }
-async fn smtp_read_reply(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Result<(u16, String), String> {
+async fn smtp_read_reply<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<(u16, String), String> {
     let mut text = String::new();
     loop {
         let mut line = String::new();
@@ -988,6 +1027,541 @@ async fn run_smtp_server(db: Db) {
     }
 }
 
+// ---------- 外部邮箱接入（Outlook/Gmail/QQ/163/自定义） ----------
+// IMAP 收信同步 + SMTP 提交发信，协议客户端自写；授权码 AES-256-GCM 加密存储，不回显、不进日志。
+#[derive(Clone)]
+struct ExternalConfig {
+    address: String,
+    username: String,
+    password: String,
+    imap_host: String,
+    imap_port: u16,
+    imap_ssl: bool,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_security: String, // ssl|starttls|none
+}
+#[derive(Deserialize)]
+struct CreateExternalReq {
+    provider: String,
+    address: String,
+    password: String,
+    username: Option<String>,
+    imap_host: String,
+    imap_port: u16,
+    imap_ssl: bool,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_security: String,
+}
+#[derive(Serialize, Clone, Default)]
+struct SyncResult { fetched: usize, inserted: usize, skipped: usize }
+
+// --- 授权码加密存储 ---
+fn secret_key() -> [u8; 32] {
+    if let Ok(secret) = std::env::var("MAIL_SECRET") {
+        if !secret.is_empty() {
+            return Sha256::digest(secret.as_bytes()).into();
+        }
+    }
+    // 无环境变量时在数据库同目录生成密钥文件（0600）；生产建议改用 MAIL_SECRET 环境变量
+    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "mail.db".into());
+    let dir = std::path::Path::new(&db_path).parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let key_path = dir.join(".mail-secret");
+    if let Ok(content) = std::fs::read_to_string(&key_path) {
+        if let Ok(bytes) = B64.decode(content.trim()) {
+            if bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&bytes);
+                return k;
+            }
+        }
+    }
+    let key: [u8; 32] = rand::random();
+    if std::fs::write(&key_path, B64.encode(key)).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    key
+}
+fn encrypt_secret(plain: &str) -> String {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let cipher = Aes256Gcm::new_from_slice(&secret_key()).expect("key len");
+    let nonce_bytes: [u8; 12] = rand::random();
+    let ct = cipher.encrypt(Nonce::from_slice(&nonce_bytes), plain.as_bytes()).expect("encrypt");
+    let mut blob = nonce_bytes.to_vec();
+    blob.extend_from_slice(&ct);
+    format!("enc:v1:{}", B64.encode(blob))
+}
+fn decrypt_secret(stored: &str) -> Result<String, String> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let Some(b64) = stored.strip_prefix("enc:v1:") else {
+        return Ok(stored.to_string()); // 兼容未加密的旧数据
+    };
+    let blob = B64.decode(b64).map_err(|_| "授权码解密失败（数据损坏）".to_string())?;
+    if blob.len() <= 12 { return Err("授权码解密失败（数据损坏）".into()); }
+    let cipher = Aes256Gcm::new_from_slice(&secret_key()).map_err(|e| e.to_string())?;
+    let pt = cipher.decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+        .map_err(|_| "授权码解密失败（密钥不匹配，检查 MAIL_SECRET / .mail-secret）".to_string())?;
+    String::from_utf8(pt).map_err(|_| "授权码解密失败".into())
+}
+fn load_external_config(conn: &Connection, account_id: &str) -> Option<ExternalConfig> {
+    let row = conn.query_row(
+        "SELECT address,ext_username,ext_password_enc,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,kind FROM accounts WHERE id=?1",
+        params![account_id],
+        |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+        )),
+    ).ok()?;
+    if row.9 != "external" { return None; }
+    Some(ExternalConfig {
+        address: row.0.clone(),
+        username: if row.1.is_empty() { row.0 } else { row.1 },
+        // 解密失败时用空密码，认证会真实失败并把原因显示给用户，不会假装成功
+        password: decrypt_secret(&row.2).unwrap_or_default(),
+        imap_host: row.3, imap_port: row.4 as u16, imap_ssl: row.5 != 0,
+        smtp_host: row.6, smtp_port: row.7 as u16, smtp_security: row.8,
+    })
+}
+
+// --- TLS 连接（rustls + webpki 根证书） ---
+type BoxRead = BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>;
+type BoxWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+fn tls_connector() -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = if std::env::var("MAIL_TLS_INSECURE").ok().as_deref() == Some("1") {
+        // 仅供本地自签证书测试，生产不要设置
+        #[derive(Debug)]
+        struct NoVerify;
+        impl rustls::client::danger::ServerCertVerifier for NoVerify {
+            fn verify_server_cert(&self, _e: &rustls::pki_types::CertificateDer<'_>, _i: &[rustls::pki_types::CertificateDer<'_>], _n: &rustls::pki_types::ServerName<'_>, _o: &[u8], _t: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(&self, _m: &[u8], _c: &rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(&self, _m: &[u8], _c: &rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+            }
+        }
+        rustls::ClientConfig::builder().dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth()
+    } else {
+        rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+    };
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+async fn tcp_connect(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::net::TcpStream::connect((host, port)),
+    ).await.map_err(|_| format!("连接 {host}:{port} 超时"))?
+     .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))
+}
+async fn wrap_tls(stream: tokio::net::TcpStream, host: &str) -> Result<(BoxRead, BoxWrite), String> {
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("服务器主机名不正确: {host}"))?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tls_connector().connect(server_name, stream),
+    ).await.map_err(|_| format!("与 {host} 建立 TLS 超时"))?
+     .map_err(|e| format!("与 {host} 建立 TLS 失败: {e}"))?;
+    let (r, w) = tokio::io::split(tls);
+    Ok((BufReader::new(Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        Box::new(w) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>))
+}
+fn split_plain(stream: tokio::net::TcpStream) -> (BoxRead, BoxWrite) {
+    let (r, w) = stream.into_split();
+    (BufReader::new(Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+     Box::new(w) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>)
+}
+async fn connect_maybe_tls(host: &str, port: u16, ssl: bool) -> Result<(BoxRead, BoxWrite), String> {
+    let stream = tcp_connect(host, port).await?;
+    if ssl { wrap_tls(stream, host).await } else { Ok(split_plain(stream)) }
+}
+
+// --- 最小 IMAP 客户端（LOGIN / ID / SELECT / UID SEARCH / UID FETCH BODY.PEEK[]） ---
+struct ImapSession { reader: BoxRead, writer: BoxWrite, tag: u32 }
+struct ImapResponse { lines: Vec<String>, literal: Option<Vec<u8>> }
+impl ImapSession {
+    async fn read_line(&mut self) -> Result<Vec<u8>, String> {
+        let mut line = Vec::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.reader.read_until(b'\n', &mut line),
+        ).await.map_err(|_| "读取 IMAP 响应超时".to_string())?
+         .map_err(|e| format!("读取 IMAP 响应失败: {e}"))?;
+        if n == 0 { return Err("IMAP 服务器关闭了连接".into()); }
+        Ok(line)
+    }
+    /// 发一条命令，读到 tagged 响应为止；literal（{n}）单独收集
+    async fn cmd(&mut self, command: &str) -> Result<ImapResponse, String> {
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        self.writer.write_all(format!("{tag} {command}\r\n").as_bytes()).await
+            .map_err(|e| format!("发送 IMAP 命令失败: {e}"))?;
+        let mut lines = Vec::new();
+        let mut literal: Option<Vec<u8>> = None;
+        loop {
+            let raw = self.read_line().await?;
+            let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+            // literal 标记 {n} 在行尾
+            if let Some(open) = line.rfind('{') {
+                if line.ends_with('}') {
+                    if let Ok(size) = line[open + 1..line.len() - 1].parse::<usize>() {
+                        let mut buf = vec![0u8; size];
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(60),
+                            self.reader.read_exact(&mut buf),
+                        ).await.map_err(|_| "读取邮件内容超时".to_string())?
+                         .map_err(|e| format!("读取邮件内容失败: {e}"))?;
+                        literal = Some(buf);
+                        lines.push(line);
+                        continue;
+                    }
+                }
+            }
+            let is_tagged = line.starts_with(&format!("{tag} "));
+            lines.push(line);
+            if is_tagged { break; }
+        }
+        Ok(ImapResponse { lines, literal })
+    }
+    fn check_ok(resp: &ImapResponse, what: &str) -> Result<(), String> {
+        let last = resp.lines.last().cloned().unwrap_or_default();
+        let mut parts = last.splitn(3, ' ');
+        let _tag = parts.next();
+        let status = parts.next().unwrap_or("");
+        if status.eq_ignore_ascii_case("OK") { return Ok(()); }
+        let detail = parts.next().unwrap_or("").trim().to_string();
+        Err(format!("{what}失败: {status} {detail}").trim().to_string())
+    }
+}
+fn imap_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+async fn imap_connect(cfg: &ExternalConfig) -> Result<ImapSession, String> {
+    let (reader, writer) = connect_maybe_tls(&cfg.imap_host, cfg.imap_port, cfg.imap_ssl).await?;
+    let mut session = ImapSession { reader, writer, tag: 0 };
+    let greeting = session.read_line().await?;
+    let greeting = String::from_utf8_lossy(&greeting).to_string();
+    if !(greeting.starts_with("* OK") || greeting.starts_with("* PREAUTH")) {
+        return Err(format!("IMAP 服务器问候异常: {}", greeting.trim()));
+    }
+    let resp = session.cmd(&format!("LOGIN {} {}", imap_quote(&cfg.username), imap_quote(&cfg.password))).await?;
+    ImapSession::check_ok(&resp, "IMAP 登录")?;
+    // 163/QQ 要求登录后发 ID 命令，否则后续命令可能被拒；失败不致命
+    let _ = session.cmd("ID (\"name\" \"vp-email\" \"version\" \"1.0\" \"vendor\" \"vp-email\")").await;
+    Ok(session)
+}
+async fn imap_select_inbox(session: &mut ImapSession) -> Result<(usize, String), String> {
+    let resp = session.cmd("SELECT INBOX").await?;
+    ImapSession::check_ok(&resp, "打开收件箱")?;
+    let mut exists = 0usize;
+    let mut uidvalidity = String::new();
+    for line in &resp.lines {
+        if line.contains(" EXISTS") {
+            if let Some(n) = line.split_whitespace().nth(1).and_then(|s| s.parse::<usize>().ok()) {
+                exists = n;
+            }
+        }
+        if let Some(pos) = line.find("UIDVALIDITY") {
+            uidvalidity = line[pos..].chars().filter(|c| c.is_ascii_digit()).collect();
+        }
+    }
+    Ok((exists, uidvalidity))
+}
+struct FetchedMail { uid: u32, flags: String, internaldate: String, raw: Vec<u8> }
+async fn imap_fetch_recent(cfg: &ExternalConfig, limit: usize) -> Result<(String, Vec<FetchedMail>), String> {
+    let mut session = imap_connect(cfg).await?;
+    let (_exists, uidvalidity) = imap_select_inbox(&mut session).await?;
+    let resp = session.cmd("UID SEARCH ALL").await?;
+    ImapSession::check_ok(&resp, "搜索邮件")?;
+    let mut uids: Vec<u32> = Vec::new();
+    for line in &resp.lines {
+        if line.starts_with("* SEARCH") {
+            uids = line[8..].split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        }
+    }
+    let start = uids.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    for uid in &uids[start..] {
+        let resp = session.cmd(&format!("UID FETCH {uid} (UID FLAGS INTERNALDATE BODY.PEEK[])")).await?;
+        ImapSession::check_ok(&resp, "拉取邮件")?;
+        let Some(raw) = resp.literal else { continue };
+        let head = resp.lines.iter().find(|l| l.contains("FETCH")).cloned().unwrap_or_default();
+        let flags = match (head.find("FLAGS ("), head.find(')')) {
+            (Some(a), Some(b)) if b > a => head[a + 7..b].to_string(),
+            _ => String::new(),
+        };
+        let internaldate = head.split("INTERNALDATE").nth(1)
+            .and_then(|s| s.split('"').nth(1)).unwrap_or("").to_string();
+        out.push(FetchedMail { uid: *uid, flags, internaldate, raw });
+    }
+    let _ = session.cmd("LOGOUT").await;
+    Ok((uidvalidity, out))
+}
+fn extract_message_id(raw: &[u8]) -> String {
+    let (headers, _) = split_headers(raw);
+    header(&headers, "message-id").unwrap_or("")
+        .trim().trim_start_matches('<').trim_end_matches('>').trim().to_string()
+}
+fn mail_date(raw: &[u8], internaldate: &str) -> String {
+    let (headers, _) = split_headers(raw);
+    if let Some(d) = header(&headers, "date") {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(d.trim()) {
+            return dt.with_timezone(&Utc).to_rfc3339();
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_str(internaldate, "%d-%b-%Y %H:%M:%S %z") {
+        return dt.with_timezone(&Utc).to_rfc3339();
+    }
+    Utc::now().to_rfc3339()
+}
+async fn sync_external(db: &Db, account_id: &str) -> Result<SyncResult, String> {
+    let cfg = {
+        let conn = db.lock().unwrap();
+        load_external_config(&conn, account_id).ok_or("不是外部邮箱账号")?
+    };
+    let result = async {
+        let (uidvalidity, mails) = imap_fetch_recent(&cfg, 50).await?;
+        let mut result = SyncResult { fetched: mails.len(), inserted: 0, skipped: 0 };
+        let conn = db.lock().unwrap();
+        for mail in &mails {
+            let message_id = extract_message_id(&mail.raw);
+            let ext_uid = format!("{uidvalidity}:{}", mail.uid);
+            let dup: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM emails WHERE account_id=?1 AND ((?2<>'' AND message_id=?2) OR ext_uid=?3)",
+                params![account_id, message_id, ext_uid], |r| r.get(0)).unwrap_or(0);
+            if dup > 0 { result.skipped += 1; continue; }
+            let parsed = parse_mail(&mail.raw);
+            let (headers, _) = split_headers(&mail.raw);
+            let to_addr = decode_header_value(header(&headers, "to").unwrap_or(&cfg.address));
+            let e = Email {
+                id: uuid::Uuid::new_v4().to_string(),
+                account_id: account_id.to_string(),
+                folder: "inbox".into(),
+                from_name: if parsed.from_name.is_empty() { parsed.from_addr.clone() } else { parsed.from_name },
+                from_addr: parsed.from_addr,
+                to_addr,
+                subject: parsed.subject,
+                body: parsed.text.clone(),
+                html_body: parsed.html,
+                attachments: serde_json::Value::Array(parsed.attachments),
+                snippet: parsed.text.chars().take(80).collect(),
+                is_read: mail.flags.contains("\\Seen"),
+                is_starred: mail.flags.contains("\\Flagged"),
+                labels: vec![],
+                delivery_status: "received".into(), delivery_error: String::new(),
+                created_at: mail_date(&mail.raw, &mail.internaldate),
+            };
+            insert_email(&conn, &e);
+            conn.execute("UPDATE emails SET message_id=?1, ext_uid=?2 WHERE id=?3",
+                params![message_id, ext_uid, e.id]).unwrap();
+            result.inserted += 1;
+        }
+        Ok::<SyncResult, String>(result)
+    }.await;
+    let conn = db.lock().unwrap();
+    match &result {
+        Ok(_) => {
+            conn.execute("UPDATE accounts SET last_sync_at=?1, last_sync_error='' WHERE id=?2",
+                params![Utc::now().to_rfc3339(), account_id]).unwrap();
+        }
+        Err(e) => {
+            conn.execute("UPDATE accounts SET last_sync_error=?1 WHERE id=?2",
+                params![e, account_id]).unwrap();
+        }
+    }
+    result
+}
+async fn create_external_account(State(db): State<Db>, Json(req): Json<CreateExternalReq>) -> Result<Json<serde_json::Value>, ApiErr> {
+    let provider = req.provider.trim().to_lowercase();
+    if !["outlook", "gmail", "qq", "163", "custom"].contains(&provider.as_str()) {
+        return Err(err(StatusCode::BAD_REQUEST, "不支持的服务商"));
+    }
+    let address = req.address.trim().to_lowercase();
+    if !address.contains('@') || address.len() < 5 {
+        return Err(err(StatusCode::BAD_REQUEST, "邮箱地址格式不正确"));
+    }
+    if req.password.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "请填写授权码 / 应用专用密码"));
+    }
+    if req.imap_host.trim().is_empty() || req.smtp_host.trim().is_empty() || req.imap_port == 0 || req.smtp_port == 0 {
+        return Err(err(StatusCode::BAD_REQUEST, "IMAP/SMTP 服务器地址和端口不能为空"));
+    }
+    if !["ssl", "starttls", "none"].contains(&req.smtp_security.as_str()) {
+        return Err(err(StatusCode::BAD_REQUEST, "SMTP 加密方式不正确"));
+    }
+    {
+        let conn = db.lock().unwrap();
+        let dup: i64 = conn.query_row("SELECT COUNT(*) FROM accounts WHERE lower(address)=?1",
+            params![address], |r| r.get(0)).unwrap_or(0);
+        if dup > 0 { return Err(err(StatusCode::CONFLICT, "该邮箱账号已接入")); }
+    }
+    let cfg = ExternalConfig {
+        address: address.clone(),
+        username: req.username.clone().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| address.clone()),
+        password: req.password.clone(),
+        imap_host: req.imap_host.trim().to_string(), imap_port: req.imap_port, imap_ssl: req.imap_ssl,
+        smtp_host: req.smtp_host.trim().to_string(), smtp_port: req.smtp_port,
+        smtp_security: req.smtp_security.clone(),
+    };
+    // 先验证 IMAP 登录 + 打开收件箱，失败把真实错误返回，不创建账号
+    {
+        let mut session = imap_connect(&cfg).await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, &e))?;
+        imap_select_inbox(&mut session).await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, &e))?;
+        let _ = session.cmd("LOGOUT").await;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO accounts(id,domain_id,address,password_hash,is_demo,created_at,kind,provider,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,ext_username,ext_password_enc)
+             VALUES(?1,NULL,?2,'',0,?3,'external',?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![id, address, now, provider, cfg.imap_host, cfg.imap_port as i64, cfg.imap_ssl as i64,
+                    cfg.smtp_host, cfg.smtp_port as i64, cfg.smtp_security, cfg.username,
+                    encrypt_secret(&req.password)],
+        ).map_err(|_| err(StatusCode::CONFLICT, "该邮箱账号已接入"))?;
+    }
+    // 接入时自动同步一次
+    let (sync, sync_error) = match sync_external(&db, &id).await {
+        Ok(r) => (Some(r), String::new()),
+        Err(e) => (None, e),
+    };
+    let account = {
+        let conn = db.lock().unwrap();
+        conn.query_row(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE id=?1"), params![id], row_to_account).unwrap()
+    };
+    Ok(Json(serde_json::json!({"account": account, "sync": sync, "sync_error": sync_error})))
+}
+async fn sync_account(State(db): State<Db>, Path(id): Path<String>) -> Result<Json<SyncResult>, ApiErr> {
+    {
+        let conn = db.lock().unwrap();
+        let kind: String = conn.query_row("SELECT kind FROM accounts WHERE id=?1", params![id], |r| r.get(0))
+            .map_err(|_| err(StatusCode::NOT_FOUND, "账号不存在"))?;
+        if kind != "external" {
+            return Err(err(StatusCode::BAD_REQUEST, "只有外部邮箱账号需要同步"));
+        }
+    }
+    sync_external(&db, &id).await
+        .map(Json)
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, &e))
+}
+
+// --- SMTP 提交发信（外部账号：465 SSL / 587 STARTTLS / 明文，AUTH LOGIN） ---
+async fn read_reply_stream(stream: &mut tokio::net::TcpStream) -> Result<(u16, String), String> {
+    // 逐字节读，避免 BufReader 预读吞掉 STARTTLS 升级后的 TLS 字节
+    let mut text = String::new();
+    loop {
+        let mut line = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            let n = stream.read(&mut b).await.map_err(|e| format!("读取 SMTP 响应失败: {e}"))?;
+            if n == 0 { return Err("对方服务器关闭了连接".into()); }
+            line.push(b[0]);
+            if b[0] == b'\n' { break; }
+        }
+        let line = String::from_utf8_lossy(&line).to_string();
+        text.push_str(&line);
+        let bytes = line.as_bytes();
+        if bytes.len() >= 4 && bytes[3] == b' ' { break; }
+        if bytes.len() < 4 { break; }
+    }
+    let code: u16 = text.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Ok((code, text.trim().to_string()))
+}
+async fn smtp_submit(cfg: &ExternalConfig, msg: &Outgoing) -> Result<(), String> {
+    let raw = build_message(&Outgoing {
+        from_addr: msg.from_addr.clone(), to_addr: msg.to_addr.clone(),
+        subject: msg.subject.clone(), body: msg.body.clone(), domain: None,
+    })?;
+    let mut stream = tcp_connect(&cfg.smtp_host, cfg.smtp_port).await?;
+    let (mut reader, mut writer) = if cfg.smtp_security == "ssl" {
+        wrap_tls(stream, &cfg.smtp_host).await?
+    } else if cfg.smtp_security == "starttls" {
+        let (code, text) = read_reply_stream(&mut stream).await?;
+        if code != 220 { return Err(format!("SMTP 服务器拒绝连接: {text}")); }
+        stream.write_all(format!("EHLO {}\r\n", mail_hostname()).as_bytes()).await
+            .map_err(|e| format!("发送 SMTP 命令失败: {e}"))?;
+        let (code, text) = read_reply_stream(&mut stream).await?;
+        if code != 250 { return Err(format!("EHLO 被拒: {text}")); }
+        stream.write_all(b"STARTTLS\r\n").await
+            .map_err(|e| format!("发送 SMTP 命令失败: {e}"))?;
+        let (code, text) = read_reply_stream(&mut stream).await?;
+        if code != 220 { return Err(format!("STARTTLS 被拒: {text}")); }
+        let (mut reader, mut writer) = wrap_tls(stream, &cfg.smtp_host).await?;
+        writer.write_all(format!("EHLO {}\r\n", mail_hostname()).as_bytes()).await
+            .map_err(|e| format!("发送 SMTP 命令失败: {e}"))?;
+        let (code, text) = smtp_read_reply(&mut reader).await?;
+        if code != 250 { return Err(format!("EHLO（TLS 后）被拒: {text}")); }
+        return smtp_auth_and_send(&mut reader, &mut writer, cfg, msg, &raw).await;
+    } else {
+        split_plain(stream)
+    };
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 220 { return Err(format!("SMTP 服务器拒绝连接: {text}")); }
+    writer.write_all(format!("EHLO {}\r\n", mail_hostname()).as_bytes()).await
+        .map_err(|e| format!("发送 SMTP 命令失败: {e}"))?;
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 250 { return Err(format!("EHLO 被拒: {text}")); }
+    smtp_auth_and_send(&mut reader, &mut writer, cfg, msg, &raw).await
+}
+async fn smtp_auth_and_send(
+    reader: &mut BoxRead, writer: &mut BoxWrite,
+    cfg: &ExternalConfig, msg: &Outgoing, raw: &str,
+) -> Result<(), String> {
+    macro_rules! cmd {
+        ($c:expr) => {
+            writer.write_all($c.as_bytes()).await.map_err(|e| format!("发送 SMTP 命令失败: {e}"))?
+        };
+    }
+    cmd!("AUTH LOGIN\r\n");
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 334 { return Err(format!("SMTP 认证不被接受: {text}")); }
+    cmd!(format!("{}\r\n", B64.encode(cfg.username.as_bytes())));
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 334 { return Err(format!("SMTP 认证失败（用户名）: {text}")); }
+    cmd!(format!("{}\r\n", B64.encode(cfg.password.as_bytes())));
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 235 {
+        return Err(format!("SMTP 认证失败，请确认授权码/应用专用密码正确: {text}"));
+    }
+    cmd!(format!("MAIL FROM:<{}>\r\n", msg.from_addr));
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 250 { return Err(format!("MAIL FROM 被拒: {text}")); }
+    cmd!(format!("RCPT TO:<{}>\r\n", msg.to_addr));
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 250 && code != 251 { return Err(format!("RCPT TO 被拒: {text}")); }
+    cmd!("DATA\r\n");
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 354 { return Err(format!("DATA 被拒: {text}")); }
+    let stuffed = raw.replace("\r\n.", "\r\n..");
+    writer.write_all(stuffed.as_bytes()).await.map_err(|e| format!("发送邮件内容失败: {e}"))?;
+    if !stuffed.ends_with("\r\n") { writer.write_all(b"\r\n").await.ok(); }
+    writer.write_all(b".\r\n").await.map_err(|e| format!("发送结束标记失败: {e}"))?;
+    let (code, text) = smtp_read_reply(reader).await?;
+    if code != 250 { return Err(format!("对方未接受邮件: {text}")); }
+    let _ = writer.write_all(b"QUIT\r\n").await;
+    Ok(())
+}
+
 // ---------- 邮件 API ----------
 async fn health() -> Json<serde_json::Value> { Json(serde_json::json!({"ok": true})) }
 
@@ -1021,7 +1595,7 @@ async fn get_email(State(db): State<Db>, Path(id): Path<String>) -> Result<Json<
 }
 async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Json<Email>, ApiErr> {
     // 发件账号：指定则用它，否则用第一个非演示账号，再否则演示账号
-    let (account_id, from_addr, domain_info) = {
+    let (account_id, from_addr, domain_info, external) = {
         let conn = db.lock().unwrap();
         let row: Option<(String, String, Option<String>)> = match &req.from_account_id {
             Some(id) => conn.query_row(
@@ -1038,7 +1612,9 @@ async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Js
                 "SELECT name,dkim_selector,dkim_private_key FROM domains WHERE id=?1", params![did],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok()
         });
-        (account_id, from_addr, domain_info)
+        // 外部账号：取 SMTP 提交配置（密码解密后使用，不回显）
+        let external = load_external_config(&conn, &account_id);
+        (account_id, from_addr, domain_info, external)
     };
     let mut email = Email {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1062,7 +1638,11 @@ async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Js
             from_addr, to_addr: req.to_addr, subject: req.subject, body: req.body,
             domain: domain_info,
         };
-        match send_outgoing(&outgoing).await {
+        let send_result = match &external {
+            Some(cfg) => smtp_submit(cfg, &outgoing).await,
+            None => send_outgoing(&outgoing).await,
+        };
+        match send_result {
             Ok(()) => {}
             Err(e) => {
                 email.delivery_status = "failed".into();
@@ -1135,6 +1715,8 @@ async fn main() {
         .route("/api/domains/{id}", axum::routing::delete(delete_domain))
         .route("/api/domains/{id}/verify", axum::routing::post(verify_domain))
         .route("/api/accounts", get(list_accounts).post(create_account))
+        .route("/api/accounts/external", axum::routing::post(create_external_account))
+        .route("/api/accounts/{id}/sync", axum::routing::post(sync_account))
         .route("/api/accounts/{id}", axum::routing::delete(delete_account))
         .route("/api/emails", get(list_emails).post(compose))
         .route("/api/emails/{id}", get(get_email).patch(patch_email).delete(delete_email))

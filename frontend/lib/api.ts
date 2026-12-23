@@ -29,6 +29,17 @@ export interface Domain {
 }
 export interface Account {
   id: string; domain_id: string | null; address: string; is_demo: boolean; created_at: string;
+  kind: string; // local|external
+  provider: string; // outlook|gmail|qq|163|custom|''
+  imap_host: string; imap_port: number; imap_ssl: boolean;
+  smtp_host: string; smtp_port: number; smtp_security: string;
+  last_sync_at: string; last_sync_error: string;
+}
+export interface SyncResult { fetched: number; inserted: number; skipped: number }
+export interface CreateExternalReq {
+  provider: string; address: string; password: string; username?: string;
+  imap_host: string; imap_port: number; imap_ssl: boolean;
+  smtp_host: string; smtp_port: number; smtp_security: string;
 }
 export interface VerifyItem {
   type: string; host: string; expected: string; found: string[]; ok: boolean; note: string;
@@ -80,4 +91,9 @@ export const api = {
   createAccount: (body: { domain_id: string; local_part: string; password: string }) =>
     req<Account>("/api/accounts", { method: "POST", body: JSON.stringify(body) }),
   deleteAccount: (id: string) => req<void>(`/api/accounts/${id}`, { method: "DELETE" }),
+  createExternalAccount: (body: CreateExternalReq) =>
+    req<{ account: Account; sync: SyncResult | null; sync_error: string }>(
+      "/api/accounts/external", { method: "POST", body: JSON.stringify(body) }),
+  syncAccount: (id: string) =>
+    req<SyncResult>(`/api/accounts/${id}/sync`, { method: "POST", body: "{}" }),
 };

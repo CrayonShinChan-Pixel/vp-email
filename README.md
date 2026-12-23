@@ -99,7 +99,9 @@ pnpm dev
 | DELETE | `/api/domains/{id}` | 删除域名（域名下有账号时拒绝） |
 | POST | `/api/domains/{id}/verify` | 实际查 DNS，逐条返回期望/查到/是否生效 |
 | GET/POST | `/api/accounts` | 账号列表 / 创建账号 `{domain_id, local_part, password}` |
-| DELETE | `/api/accounts/{id}` | 删除账号（连同其邮件） |
+| POST | `/api/accounts/external` | 接入外部邮箱 `{provider, address, password, imap_host, imap_port, imap_ssl, smtp_host, smtp_port, smtp_security}`；先验证 IMAP 登录，成功后自动同步 |
+| POST | `/api/accounts/{id}/sync` | 手动同步外部账号收件箱最近 50 封（按 Message-ID/UID 去重） |
+| DELETE | `/api/accounts/{id}` | 删除账号（连同其邮件；外部账号连同同步邮件一起删） |
 | GET | `/api/emails?account_id=&folder=&label=&starred=&unread=&q=` | 邮件列表（筛选/搜索） |
 | GET | `/api/emails/{id}` | 邮件详情 |
 | POST | `/api/emails` | 写邮件 `{from_account_id?, to_addr, subject, body, draft}`；非草稿真投递，结果看 `delivery_status`/`delivery_error` |
@@ -108,9 +110,35 @@ pnpm dev
 | GET | `/api/folders?account_id=` | 文件夹列表（含计数/未读数） |
 | GET | `/api/labels?account_id=` | 标签列表（含计数） |
 
+## 接入外部邮箱（Outlook / Gmail / QQ / 163 / 自定义）
+
+设置弹窗「接入外部邮箱」里选服务商预设，填邮箱地址 + 授权码/应用专用密码即可，
+服务器地址/端口/加密方式可改。预设：
+
+| 服务商 | IMAP | SMTP 提交 | 凭据 |
+|---|---|---|---|
+| Outlook | outlook.office365.com:993 SSL | smtp.office365.com:587 STARTTLS | 应用密码 |
+| Gmail | imap.gmail.com:993 SSL | smtp.gmail.com:465 SSL | 应用专用密码（需开两步验证） |
+| QQ 邮箱 | imap.qq.com:993 SSL | smtp.qq.com:465 SSL | 授权码（设置 → 账户 → 开启 IMAP/SMTP 后生成） |
+| 163 邮箱 | imap.163.com:993 SSL | smtp.163.com:465 SSL | 授权码（设置 → POP3/SMTP/IMAP → 开启 IMAP 后新增） |
+
+- 收信：自写 IMAP 客户端（LOGIN / ID / SELECT / UID SEARCH / UID FETCH BODY.PEEK[]，
+  含 163/QQ 要求的 ID 命令），接入时自动同步、也可手动点「同步」，拉收件箱最近 50 封，
+  按 Message-ID / UID 去重，已读/星标状态一并同步。同步失败把服务器真实错误显示出来。
+- 发信：从外部账号写邮件走其 SMTP 提交服务器（465 SSL / 587 STARTTLS / 明文，AUTH LOGIN）；
+  本地域名账号仍走查 MX 直连 + DKIM 签名。
+- 凭据存储：授权码用 AES-256-GCM 加密后存 SQLite，不回显、不进日志。密钥来自环境变量
+  `MAIL_SECRET`；未设置时在数据库同目录生成 `.mail-secret`（0600）。注意：密钥文件和数据库
+  放在同一台机器上，加密主要防数据库文件单独泄露；生产环境建议用 `MAIL_SECRET` 并妥善保管，
+  两者都丢了已接入账号需要重新接入。`MAIL_TLS_INSECURE=1` 仅供本地自签证书测试，生产不要开。
+- **OAuth2 未实现**：Gmail/Outlook 目前用应用专用密码/应用密码接入。OAuth 接入需要先在
+  Google/Microsoft 注册应用拿 client id/secret、做授权跳转与 token 刷新，后续可在此基础上加
+  （IMAP/SMTP 的 XOAUTH2 认证），这一版不要假装支持。
+
 ## 未实现
 
-- **IMAP 未实现**：目前只能用网页版收发。后续接法：后端加 IMAP 服务（如基于
+- **本机 IMAP 服务未实现**：自有域名邮箱还不能用手机邮件 App 以 IMAP 接入，只能用网页版；
+  上面的 IMAP 是「客户端同步外部邮箱」。后续接法：后端加 IMAP 服务（如基于
   `imap-codec` 自写，或把存储层换成 Stalwart/Mailcow 这类现成邮件服务器再对接），
   账号密码已是 argon2 哈希，可直接用于 IMAP LOGIN 校验。
 - SMTP 入站无 STARTTLS、无垃圾过滤（SPF/DKIM 校验、灰名单等未做），
