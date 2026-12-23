@@ -26,7 +26,7 @@ const FALLBACK_LABELS: LabelInfo[] = [
   {key:"personal",name:"个人",color:"#22c55e",count:0},{key:"spam",name:"垃圾邮件",color:"#ef4444",count:0},
   {key:"work",name:"工作",color:"#3b82f6",count:0},{key:"archived",name:"已存档",color:"#6b7280",count:0},
   {key:"important",name:"重要",color:"#f97316",count:0}];
-const SELECT_CLS="h-9 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
+const SELECT_CLS="h-10 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
 const PROVIDERS:Record<string,{name:string;imap_host:string;imap_port:number;imap_ssl:boolean;smtp_host:string;smtp_port:number;smtp_security:string;hint:string}>={
   outlook:{name:"Outlook",imap_host:"outlook.office365.com",imap_port:993,imap_ssl:true,smtp_host:"smtp.office365.com",smtp_port:587,smtp_security:"starttls",hint:"用应用密码（不是登录密码）：Microsoft 账户 → 安全 → 高级安全选项 → 应用密码；并在 Outlook 网页版 设置 → 邮件 → 同步电子邮件 中开启 IMAP。"},
   gmail:{name:"Gmail",imap_host:"imap.gmail.com",imap_port:993,imap_ssl:true,smtp_host:"smtp.gmail.com",smtp_port:465,smtp_security:"ssl",hint:"用应用专用密码（不是登录密码）：Google 账户需先开启两步验证，再到 应用专用密码 页面生成；在 Gmail 设置 → 查看所有设置 → 转发和 POP/IMAP 中启用 IMAP。"},
@@ -164,20 +164,20 @@ export default function MailPage(){
         {!isCollapsed&&<p className="px-2 pb-1 text-xs text-muted-foreground">邮件</p>}
         {folders.map(f=>(
           <button key={f.key} onClick={()=>navigate({type:"folder",key:f.key,name:f.name})}
-            className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",view.type==="folder"&&view.key===f.key&&"bg-muted font-medium")}>
+            className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted",view.type==="folder"&&view.key===f.key&&"bg-muted font-medium")}>
             {ICONS[f.key]}{!isCollapsed&&<span className="flex-1 text-left">{f.name}</span>}
             {!isCollapsed&&f.unread>0&&<Badge variant="secondary">{f.unread}</Badge>}
             {!isCollapsed&&f.unread===0&&f.count>0&&<span className="text-xs text-muted-foreground">{f.count}</span>}
           </button>))}
         {!isCollapsed&&(<>
-          <button className="mt-4 flex w-full items-center px-2 pb-1 text-xs text-muted-foreground" onClick={()=>setFoldersOpen(!foldersOpen)}>
+          <button className="mt-4 flex h-10 w-full items-center px-2 text-xs text-muted-foreground" onClick={()=>setFoldersOpen(!foldersOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!foldersOpen&&"-rotate-90")}/>文件夹<span className="ml-auto text-sm">+</span></button>
           {foldersOpen&&<p className="px-2 py-1 text-sm text-muted-foreground">暂无自定义文件夹</p>}
-          <button className="mt-4 flex w-full items-center px-2 pb-1 text-xs text-muted-foreground" onClick={()=>setLabelsOpen(!labelsOpen)}>
+          <button className="mt-4 flex h-10 w-full items-center px-2 text-xs text-muted-foreground" onClick={()=>setLabelsOpen(!labelsOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!labelsOpen&&"-rotate-90")}/>标签<span className="ml-auto text-sm">+</span></button>
           {labelsOpen&&labels.map(l=>(
             <button key={l.key} onClick={()=>navigate({type:"label",key:l.key,name:l.name})}
-              className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",view.type==="label"&&view.key===l.key&&"bg-muted font-medium")}>
+              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted",view.type==="label"&&view.key===l.key&&"bg-muted font-medium")}>
               <span className="size-2 rounded-full" style={{background:l.color}}/><span className="flex-1 text-left">{l.name}</span>
               {l.count>0&&<span className="text-xs text-muted-foreground">{l.count}</span>}
             </button>))}
@@ -188,7 +188,7 @@ export default function MailPage(){
         <Button variant="ghost" size={isCollapsed?"icon-sm":"sm"} aria-label="退出登录" onClick={logout}>
           <LogOut className="size-4"/>{!isCollapsed&&"退出登录"}</Button>
       </div>
-      <button className={cn("items-center gap-1 border-t px-3 py-2.5 text-sm text-muted-foreground hover:bg-muted",mobile?"hidden":"flex")} onClick={()=>setCollapsed(!collapsed)}>
+      <button className={cn("h-10 shrink-0 items-center gap-1 border-t px-3 text-sm text-muted-foreground hover:bg-muted",mobile?"hidden":"flex")} onClick={()=>setCollapsed(!collapsed)}>
         <ChevronLeft className={cn("size-4 transition-transform",isCollapsed&&"rotate-180")}/>{!isCollapsed&&"收起导航栏"}
       </button>
     </>);};
@@ -216,7 +216,7 @@ export default function MailPage(){
             <Input className="mt-1" type="password" placeholder="密码" autoComplete="current-password"
               value={loginForm.password} onChange={e=>setLoginForm({...loginForm,password:e.target.value})}/></label>
           {loginError&&<p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{loginError}</p>}
-          <Button type="submit" className="h-9 w-full" disabled={loginBusy||!loginForm.username.trim()||!loginForm.password}>
+          <Button type="submit" className="w-full" disabled={loginBusy||!loginForm.username.trim()||!loginForm.password}>
             {loginBusy?"登录中…":"登录"}</Button>
         </div>
       </form>
@@ -243,7 +243,7 @@ export default function MailPage(){
         <aside className="hidden w-56 shrink-0 flex-col gap-1 border-r p-3 md:flex">
           {SETTINGS_TABS.map(t=>(
             <button key={t.key} onClick={()=>setSettingsTab(t.key)}
-              className={cn("flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-muted",settingsTab===t.key&&"bg-muted font-medium")}>
+              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-3 text-left text-sm hover:bg-muted",settingsTab===t.key&&"bg-muted font-medium")}>
               {t.icon}{t.name}
             </button>))}
         </aside>
@@ -255,8 +255,8 @@ export default function MailPage(){
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
     <p className="mb-2 text-xs text-muted-foreground">当前管理员：{authUser}。修改密码后，其他设备的登录会失效。</p>
     <div className="flex flex-col gap-2 sm:flex-row">
-      <Input type="password" placeholder="旧密码" autoComplete="current-password" value={pwForm.old_password} onChange={e=>setPwForm({...pwForm,old_password:e.target.value})} className="flex-1"/>
-      <Input type="password" placeholder="新密码（至少 6 位）" autoComplete="new-password" value={pwForm.new_password} onChange={e=>setPwForm({...pwForm,new_password:e.target.value})} className="flex-1"/>
+      <Input type="password" placeholder="旧密码" autoComplete="current-password" value={pwForm.old_password} onChange={e=>setPwForm({...pwForm,old_password:e.target.value})} className="w-full shrink-0 sm:w-auto sm:flex-1"/>
+      <Input type="password" placeholder="新密码（至少 6 位）" autoComplete="new-password" value={pwForm.new_password} onChange={e=>setPwForm({...pwForm,new_password:e.target.value})} className="w-full shrink-0 sm:w-auto sm:flex-1"/>
       <Button onClick={changePassword} disabled={pwBusy||!pwForm.old_password||pwForm.new_password.length<6}>{pwBusy?"修改中…":"修改密码"}</Button>
       <Button variant="outline" onClick={logout}><LogOut className="size-4"/>退出登录</Button>
     </div>
@@ -289,7 +289,7 @@ export default function MailPage(){
               <span className="font-mono">{r.host}</span>
               {r.priority!=null&&<span className="text-muted-foreground">优先级 {r.priority}</span>}
               {v&&<span className={v.ok?"text-green-600":"text-destructive"}>{v.ok?"已生效":v.note}</span>}
-              <Button size="sm" variant="ghost" className="ml-auto h-6 px-2" onClick={()=>copyText(r.value,key)}>
+              <Button size="sm" variant="ghost" className="ml-auto" onClick={()=>copyText(r.value,key)}>
                 {copied===key?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}复制值</Button>
             </div>
             <p className="mt-1 font-mono break-all">{r.value}</p>
@@ -320,7 +320,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind!=="external").length===0&&<p className="text-sm text-muted-foreground">暂无邮箱账号。</p>}
       {accounts.filter(a=>a.kind!=="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
@@ -342,9 +342,9 @@ export default function MailPage(){
   <section>
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>接入外部邮箱</h3>
     <div className="flex flex-col gap-2 sm:flex-row">
-      <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("google")}>
+      <Button variant="outline" className="w-full shrink-0 sm:w-auto sm:flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("google")}>
         {oauthBusy==="google"?"跳转中…":"用 Google 登录（Gmail）"}</Button>
-      <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("microsoft")}>
+      <Button variant="outline" className="w-full shrink-0 sm:w-auto sm:flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("microsoft")}>
         {oauthBusy==="microsoft"?"跳转中…":"用 Microsoft 登录（Outlook）"}</Button>
     </div>
     {oauthStatus&&(!oauthStatus.google.configured||!oauthStatus.microsoft.configured)&&(
@@ -361,8 +361,8 @@ export default function MailPage(){
     </div>
     <p className="mt-2 text-xs leading-5 text-muted-foreground">{PROVIDERS[extProvider].hint}</p>
     <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-      <Input placeholder="邮箱地址" value={extForm.address} onChange={e=>setExtForm({...extForm,address:e.target.value})} className="flex-1"/>
-      <Input type="password" placeholder="授权码 / 应用专用密码" value={extForm.password} onChange={e=>setExtForm({...extForm,password:e.target.value})} className="flex-1"/>
+      <Input placeholder="邮箱地址" value={extForm.address} onChange={e=>setExtForm({...extForm,address:e.target.value})} className="w-full shrink-0 sm:w-auto sm:flex-1"/>
+      <Input type="password" placeholder="授权码 / 应用专用密码" value={extForm.password} onChange={e=>setExtForm({...extForm,password:e.target.value})} className="w-full shrink-0 sm:w-auto sm:flex-1"/>
     </div>
     <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
       <label className="block text-xs text-muted-foreground">IMAP 服务器<Input className="mt-1" value={extForm.imap_host} onChange={e=>setExtForm({...extForm,imap_host:e.target.value})}/></label>
@@ -389,7 +389,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind==="external").length===0&&<p className="text-sm text-muted-foreground">暂未接入外部邮箱。</p>}
       {accounts.filter(a=>a.kind==="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
