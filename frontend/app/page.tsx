@@ -235,9 +235,9 @@ export default function MailPage(){
         <h1 className="text-base font-semibold">设置</h1>
         <Button variant="ghost" size="icon-sm" aria-label="切换主题" className="ml-auto" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
       </header>
-      <nav className="flex gap-1 overflow-x-auto border-b px-3 py-2 md:hidden">
+      <nav className="flex max-w-full gap-1 overflow-x-auto border-b px-3 py-2 [-webkit-overflow-scrolling:touch] md:hidden">
         {SETTINGS_TABS.map(t=>(
-          <Button key={t.key} size="sm" variant={settingsTab===t.key?"default":"outline"} className="shrink-0" onClick={()=>setSettingsTab(t.key)}>{t.icon}{t.name}</Button>))}
+          <Button key={t.key} size="sm" variant={settingsTab===t.key?"default":"outline"} className="min-w-0 flex-1 px-1" onClick={()=>setSettingsTab(t.key)}>{t.icon}<span className="truncate">{t.name}</span></Button>))}
       </nav>
       <div className="flex min-h-0 flex-1">
         <aside className="hidden w-56 shrink-0 flex-col gap-1 border-r p-3 md:flex">
@@ -249,7 +249,7 @@ export default function MailPage(){
         </aside>
         <main className="min-w-0 flex-1 overflow-y-auto">
           <div key={settingsTab} className="anim-view mx-auto w-full max-w-3xl space-y-6 px-4 py-5 md:px-6 md:py-6">
-            {settingsMsg&&<p key={settingsMsg} className="anim-toast rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
+            {settingsMsg&&<p key={settingsMsg} className="anim-toast rounded-md bg-muted px-3 py-2 text-sm [overflow-wrap:anywhere]">{settingsMsg}</p>}
             {settingsTab==="login"&&(<>
   <section>
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
@@ -266,15 +266,15 @@ export default function MailPage(){
   <section>
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Globe className="size-4"/>添加域名</h3>
     <div className="flex gap-2">
-      <Input placeholder="example.com" value={newDomain} onChange={e=>setNewDomain(e.target.value)}/>
-      <Button onClick={addDomain} disabled={!newDomain.trim()}><Plus className="size-4"/>添加</Button>
+      <Input className="min-w-0 flex-1" placeholder="example.com" value={newDomain} onChange={e=>setNewDomain(e.target.value)}/>
+      <Button className="shrink-0" onClick={addDomain} disabled={!newDomain.trim()}><Plus className="size-4"/>添加</Button>
     </div>
     <p className="mt-1 text-xs text-muted-foreground">添加后自动生成 DKIM 密钥，并给出要去 DNS 服务商添加的解析记录。</p>
   </section>
   {domains.map(d=>(
     <section key={d.id} className="anim-fade rounded-lg border p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">{d.name}</span>
+        <span className="min-w-0 font-medium break-all">{d.name}</span>
         <Button size="sm" variant="outline" onClick={()=>verifyDomain(d.id)}>验证解析</Button>
         <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={async()=>{try{await api.deleteDomain(d.id);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}><Trash2 className="size-4"/>删除域名</Button>
       </div>
@@ -286,7 +286,7 @@ export default function MailPage(){
           <div key={i} className="rounded-md bg-muted/60 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">{r.type}</Badge>
-              <span className="font-mono">{r.host}</span>
+              <span className="min-w-0 font-mono break-all">{r.host}</span>
               {r.priority!=null&&<span className="text-muted-foreground">优先级 {r.priority}</span>}
               {v&&<span className={v.ok?"text-green-600":"text-destructive"}>{v.ok?"已生效":v.note}</span>}
               <Button size="sm" variant="ghost" className="ml-auto" onClick={()=>copyText(r.value,key)}>
@@ -304,15 +304,15 @@ export default function MailPage(){
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>创建邮箱账号</h3>
     {domains.length===0?<p className="text-sm text-muted-foreground">先添加域名，才能创建域名邮箱。</p>:(
     <div className="flex flex-col gap-2 sm:flex-row">
-      <div className="flex flex-1 items-center gap-1">
-        <Input placeholder="前缀，如 parker" value={newLocal} onChange={e=>setNewLocal(e.target.value)}/>
+      <div className="flex min-w-0 flex-1 items-center gap-1">
+        <Input className="min-w-0 flex-1" placeholder="前缀，如 parker" value={newLocal} onChange={e=>setNewLocal(e.target.value)}/>
         <span className="text-sm text-muted-foreground">@</span>
-        <select className={SELECT_CLS} value={newAccountDomain||domains[0].id} onChange={e=>setNewAccountDomain(e.target.value)}>
+        <select className={`${SELECT_CLS} min-w-0 max-w-[46%] shrink`} value={newAccountDomain||domains[0].id} onChange={e=>setNewAccountDomain(e.target.value)}>
           {domains.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
         </select>
       </div>
       <Input type="password" placeholder="密码（至少 6 位）" value={newPassword} onChange={e=>setNewPassword(e.target.value)} className="sm:w-44"/>
-      <Button onClick={addAccount} disabled={!newLocal.trim()||newPassword.length<6}><Plus className="size-4"/>创建</Button>
+      <Button className="shrink-0" onClick={addAccount} disabled={!newLocal.trim()||newPassword.length<6}><Plus className="size-4"/>创建</Button>
     </div>)}
   </section>
   <section>
@@ -330,9 +330,9 @@ export default function MailPage(){
             {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}
           </span>
           {a.kind==="external"&&(
-            <Button size="sm" variant="outline" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
+            <Button size="sm" variant="outline" className="shrink-0" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
               <RefreshCw className={cn("size-3.5",syncingId===a.id&&"animate-spin")}/>同步</Button>)}
-          <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
+          <Button size="sm" variant="ghost" className="shrink-0 text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
             <X className="size-4"/>删除</Button>
         </div>))}
     </div>
@@ -348,12 +348,12 @@ export default function MailPage(){
         {oauthBusy==="microsoft"?"跳转中…":"用 Microsoft 登录（Outlook）"}</Button>
     </div>
     {oauthStatus&&(!oauthStatus.google.configured||!oauthStatus.microsoft.configured)&&(
-      <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+      <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
         {!oauthStatus.google.configured&&<p>Google OAuth 未配置：{oauthStatus.google.hint}</p>}
         {!oauthStatus.microsoft.configured&&<p>Microsoft OAuth 未配置：{oauthStatus.microsoft.hint}</p>}
       </div>)}
     {oauthStatus&&oauthStatus.google.configured&&oauthStatus.microsoft.configured&&(
-      <p className="mt-2 text-xs text-muted-foreground">Google / Microsoft OAuth 已配置，点上方按钮跳转授权，回来自动同步。回调地址：{oauthStatus.google.redirect_uri} / {oauthStatus.microsoft.redirect_uri}</p>)}
+      <p className="mt-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">Google / Microsoft OAuth 已配置，点上方按钮跳转授权，回来自动同步。回调地址：{oauthStatus.google.redirect_uri} / {oauthStatus.microsoft.redirect_uri}</p>)}
     <p className="mt-2 text-xs text-muted-foreground">QQ 邮箱和 163 邮箱没有公开的 OAuth 邮箱接入，请用下方授权码方式接入。</p>
     <div className="mt-3 flex flex-wrap gap-2">
       {["outlook","gmail","qq","163","custom"].map(key=>{const p=PROVIDERS[key];return (
@@ -365,15 +365,15 @@ export default function MailPage(){
       <Input type="password" placeholder="授权码 / 应用专用密码" value={extForm.password} onChange={e=>setExtForm({...extForm,password:e.target.value})} className="w-full shrink-0 sm:w-auto sm:flex-1"/>
     </div>
     <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-      <label className="block text-xs text-muted-foreground">IMAP 服务器<Input className="mt-1" value={extForm.imap_host} onChange={e=>setExtForm({...extForm,imap_host:e.target.value})}/></label>
-      <label className="block text-xs text-muted-foreground">IMAP 端口<Input className="mt-1" inputMode="numeric" value={extForm.imap_port} onChange={e=>setExtForm({...extForm,imap_port:e.target.value})}/></label>
-      <label className="block text-xs text-muted-foreground">SMTP 服务器<Input className="mt-1" value={extForm.smtp_host} onChange={e=>setExtForm({...extForm,smtp_host:e.target.value})}/></label>
-      <label className="block text-xs text-muted-foreground">SMTP 端口<Input className="mt-1" inputMode="numeric" value={extForm.smtp_port} onChange={e=>setExtForm({...extForm,smtp_port:e.target.value})}/></label>
-      <label className="block text-xs text-muted-foreground">IMAP 加密
+      <label className="block min-w-0 text-xs text-muted-foreground">IMAP 服务器<Input className="mt-1" value={extForm.imap_host} onChange={e=>setExtForm({...extForm,imap_host:e.target.value})}/></label>
+      <label className="block min-w-0 text-xs text-muted-foreground">IMAP 端口<Input className="mt-1" inputMode="numeric" value={extForm.imap_port} onChange={e=>setExtForm({...extForm,imap_port:e.target.value})}/></label>
+      <label className="block min-w-0 text-xs text-muted-foreground">SMTP 服务器<Input className="mt-1" value={extForm.smtp_host} onChange={e=>setExtForm({...extForm,smtp_host:e.target.value})}/></label>
+      <label className="block min-w-0 text-xs text-muted-foreground">SMTP 端口<Input className="mt-1" inputMode="numeric" value={extForm.smtp_port} onChange={e=>setExtForm({...extForm,smtp_port:e.target.value})}/></label>
+      <label className="block min-w-0 text-xs text-muted-foreground">IMAP 加密
         <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.imap_ssl?"ssl":"none"} onChange={e=>setExtForm({...extForm,imap_ssl:e.target.value==="ssl"})}>
           <option value="ssl">SSL</option><option value="none">无（明文）</option>
         </select></label>
-      <label className="block text-xs text-muted-foreground">SMTP 加密
+      <label className="block min-w-0 text-xs text-muted-foreground">SMTP 加密
         <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.smtp_security} onChange={e=>setExtForm({...extForm,smtp_security:e.target.value})}>
           <option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">无（明文）</option>
         </select></label>
@@ -399,9 +399,9 @@ export default function MailPage(){
             {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}
           </span>
           {a.kind==="external"&&(
-            <Button size="sm" variant="outline" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
+            <Button size="sm" variant="outline" className="shrink-0" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
               <RefreshCw className={cn("size-3.5",syncingId===a.id&&"animate-spin")}/>同步</Button>)}
-          <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
+          <Button size="sm" variant="ghost" className="shrink-0 text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
             <X className="size-4"/>删除</Button>
         </div>))}
     </div>
@@ -428,16 +428,16 @@ export default function MailPage(){
     <section className="flex w-full min-w-0 flex-1 flex-col md:w-96 md:flex-none md:shrink-0 md:border-r">
       <div className="flex items-center gap-2 border-b px-3 py-2 md:hidden">
         <Button variant="ghost" size="icon" aria-label="打开导航" onClick={()=>setDrawerOpen(true)}><Menu className="size-5"/></Button>
-        <span className="flex-1 truncate font-semibold">{view.name}</span>
-        <Button onClick={()=>setComposeOpen(true)}><PenLine className="size-4"/>写邮件</Button>
+        <span className="min-w-0 flex-1 truncate font-semibold">{view.name}</span>
+        <Button className="shrink-0" onClick={()=>setComposeOpen(true)}><PenLine className="size-4"/>写邮件</Button>
       </div>
       <div className="flex items-center gap-2 border-b p-3">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <Search className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"/>
           <Input className="pl-8" placeholder="搜索发件人、主题、内容…" value={query} onChange={e=>setQuery(e.target.value)}/>
         </div>
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button variant="outline"><SlidersHorizontal className="size-3.5"/> 筛选</Button>}/>
+          <DropdownMenuTrigger render={<Button variant="outline" className="shrink-0"><SlidersHorizontal className="size-3.5"/> 筛选</Button>}/>
           <DropdownMenuContent>
             <DropdownMenuItem onClick={()=>setTab("unread")}>只看未读</DropdownMenuItem>
             <DropdownMenuItem onClick={()=>setTab("all")}>显示全部</DropdownMenuItem>
@@ -453,14 +453,14 @@ export default function MailPage(){
           <TabsList><TabsTrigger value="all">全部</TabsTrigger><TabsTrigger value="unread">未读</TabsTrigger></TabsList>
         </Tabs>
       </div>
-      {error&&<p key={error} className="anim-toast border-b bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+      {error&&<p key={error} className="anim-toast border-b bg-destructive/10 px-3 py-2 text-sm break-words text-destructive">{error}</p>}
       <ScrollArea className="flex-1"><div key={`${view.type}-${view.key}-${tab}-${accountId}`}>
         {emails.length===0?<p className="anim-fade py-16 text-center text-sm text-muted-foreground">这里暂时空着</p>
         :emails.map((e,i)=>(
           <button key={e.id} style={{"--i":i} as React.CSSProperties} onClick={()=>openEmail(e)} className={cn("anim-item block w-full border-b px-4 py-3 text-left transition-colors hover:bg-muted/60",selected?.id===e.id&&"bg-muted")}>
             <div className="flex items-baseline gap-2">
               {!e.is_read&&<span className="size-2 shrink-0 rounded-full bg-blue-500"/>}
-              <span className={cn("flex-1 truncate text-sm",!e.is_read&&"font-semibold")}>{e.folder==="sent"||e.folder==="drafts"?e.to_addr:e.from_name}</span>
+              <span className={cn("min-w-0 flex-1 truncate text-sm",!e.is_read&&"font-semibold")}>{e.folder==="sent"||e.folder==="drafts"?e.to_addr:e.from_name}</span>
               {e.is_starred&&<Star className="size-3.5 fill-amber-400 text-amber-400"/>}
               <span className="text-xs text-muted-foreground">{fmtDate(e.created_at)}</span>
             </div>
@@ -490,25 +490,25 @@ export default function MailPage(){
             <Trash2 className="size-4"/>{selected.folder==="trash"?"彻底删除":"删除"}</Button>
         </div>
         <ScrollArea className="flex-1"><div key={selected.id} className="anim-detail mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
-          <h2 className="text-xl font-semibold">{selected.subject||"（无主题）"}</h2>
+          <h2 className="text-xl font-semibold break-words">{selected.subject||"（无主题）"}</h2>
           <div className="mt-4 flex items-center gap-3">
             <Avatar><AvatarFallback>{selected.from_name.slice(0,1)}</AvatarFallback></Avatar>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-medium">{selected.from_name} <span className="font-normal text-muted-foreground">&lt;{selected.from_addr}&gt;</span></p>
               <p className="truncate text-xs text-muted-foreground">收件人：{selected.to_addr}</p>
             </div>
-            <span className="text-xs text-muted-foreground">{new Date(selected.created_at).toLocaleString("zh-CN")}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">{new Date(selected.created_at).toLocaleString("zh-CN")}</span>
           </div>
           <Separator className="my-5"/>
           {selected.delivery_status==="failed"&&<p className="anim-toast mb-4 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">发送失败：{selected.delivery_error}</p>}
-          <div className="text-sm leading-7 whitespace-pre-wrap">{selected.body}</div>
+          <div className="text-sm leading-7 whitespace-pre-wrap [overflow-wrap:anywhere]">{selected.body}</div>
           {selected.attachments.length>0&&<div className="mt-5 space-y-1">{selected.attachments.map((a,i)=>(
             <p key={i} className="flex items-center gap-2 text-sm text-muted-foreground"><Paperclip className="size-4"/>{a.filename}<span className="text-xs">({Math.max(1,Math.round(a.size/1024))} KB)</span></p>))}</div>}
         </div></ScrollArea></>)}
     </main>
 
     <Dialog open={composeOpen} onOpenChange={setComposeOpen}>
-      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="max-h-[92dvh] overflow-x-hidden overflow-y-auto sm:max-w-lg">
         <DialogHeader><DialogTitle>写邮件</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <label className="block text-xs text-muted-foreground">发件人

@@ -126,6 +126,11 @@
   html {
     @apply font-sans;
     }
+  /* 横向溢出兜底：真正的溢出元素在组件层修复，这里防止整页左右滑动 */
+  html,body{
+    overflow-x:clip;
+    max-width:100%;
+    }
 }
 /* ---- 全局优雅过渡动画 ---- */
 :root{
