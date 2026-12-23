@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTheme } from "next-themes";
-import { Archive, ArchiveRestore, ChevronDown, ChevronLeft, Clock, Copy, File, Inbox, Mail, MailOpen, Moon, MoreHorizontal, PenLine, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronDown, ChevronLeft, ArrowLeft, Clock, Copy, File, Inbox, Mail, MailOpen, Menu, Moon, MoreHorizontal, PenLine, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -41,6 +41,7 @@ export default function MailPage(){
   const [foldersOpen,setFoldersOpen]=useState(true);
   const [labelsOpen,setLabelsOpen]=useState(true);
   const [composeOpen,setComposeOpen]=useState(false);
+  const [drawerOpen,setDrawerOpen]=useState(false);
   const [form,setForm]=useState({to_addr:"",subject:"",body:""});
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
@@ -53,18 +54,20 @@ export default function MailPage(){
   async function openEmail(e:Email){setSelected(e);if(!e.is_read){const u=await api.patch(e.id,{is_read:true}).catch(()=>e);setSelected(u);setEmails(xs=>xs.map(x=>x.id===e.id?u:x));refreshMeta();}}
   async function submitCompose(draft:boolean){await api.compose({...form,draft});setComposeOpen(false);setForm({to_addr:"",subject:"",body:""});await Promise.all([load(),refreshMeta()]);}
 
-  return(
-  <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
-    <aside className={cn("flex shrink-0 flex-col border-r transition-all",collapsed?"w-16":"w-60")}>
+  const navContent=(mobile:boolean)=>{
+    const isCollapsed=mobile?false:collapsed;
+    const navigate=(v:{type:"folder"|"label";key:string;name:string})=>{setView(v);setSelected(null);setDrawerOpen(false);};
+    return (<>
+
       <div className="flex items-center gap-2 px-3 pt-3">
         <div className="flex size-7 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-4"/></div>
-        {!collapsed&&<span className="font-semibold">冰美式</span>}
+        {!isCollapsed&&<span className="font-semibold">冰美式</span>}
         <div className="ml-auto flex">
           <Button variant="ghost" size="icon-sm" aria-label="切换主题" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
           <Button variant="ghost" size="icon-sm" aria-label="设置"><Settings className="size-4"/></Button>
         </div>
       </div>
-      {!collapsed&&(
+      {!isCollapsed&&(
         <div className="flex items-center gap-1 px-3 pt-3">
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="flex-1 justify-start"><Mail className="size-3.5"/> vip18@seemail.example<ChevronDown className="ml-auto size-3.5"/></Button>}/>
@@ -75,36 +78,54 @@ export default function MailPage(){
           </DropdownMenu>
           <Button variant="outline" size="icon-sm" aria-label="复制邮箱地址" onClick={()=>navigator.clipboard?.writeText("vip18@seemail.example")}><Copy className="size-3.5"/></Button>
         </div>)}
-      <div className="px-3 pt-3"><Button className="w-full" onClick={()=>setComposeOpen(true)}><PenLine className="size-4"/>{!collapsed&&"写邮件"}</Button></div>
+      <div className="px-3 pt-3"><Button className="w-full" onClick={()=>{setDrawerOpen(false);setComposeOpen(true);}}><PenLine className="size-4"/>{!isCollapsed&&"写邮件"}</Button></div>
       <ScrollArea className="flex-1 px-2 py-3">
-        {!collapsed&&<p className="px-2 pb-1 text-xs text-muted-foreground">邮件</p>}
+        {!isCollapsed&&<p className="px-2 pb-1 text-xs text-muted-foreground">邮件</p>}
         {folders.map(f=>(
-          <button key={f.key} onClick={()=>{setView({type:"folder",key:f.key,name:f.name});setSelected(null);}}
+          <button key={f.key} onClick={()=>navigate({type:"folder",key:f.key,name:f.name})}
             className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",view.type==="folder"&&view.key===f.key&&"bg-muted font-medium")}>
-            {ICONS[f.key]}{!collapsed&&<span className="flex-1 text-left">{f.name}</span>}
-            {!collapsed&&f.unread>0&&<Badge variant="secondary">{f.unread}</Badge>}
-            {!collapsed&&f.unread===0&&f.count>0&&<span className="text-xs text-muted-foreground">{f.count}</span>}
+            {ICONS[f.key]}{!isCollapsed&&<span className="flex-1 text-left">{f.name}</span>}
+            {!isCollapsed&&f.unread>0&&<Badge variant="secondary">{f.unread}</Badge>}
+            {!isCollapsed&&f.unread===0&&f.count>0&&<span className="text-xs text-muted-foreground">{f.count}</span>}
           </button>))}
-        {!collapsed&&(<>
+        {!isCollapsed&&(<>
           <button className="mt-4 flex w-full items-center px-2 pb-1 text-xs text-muted-foreground" onClick={()=>setFoldersOpen(!foldersOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!foldersOpen&&"-rotate-90")}/>文件夹<span className="ml-auto text-sm">+</span></button>
           {foldersOpen&&<p className="px-2 py-1 text-sm text-muted-foreground">暂无自定义文件夹</p>}
           <button className="mt-4 flex w-full items-center px-2 pb-1 text-xs text-muted-foreground" onClick={()=>setLabelsOpen(!labelsOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!labelsOpen&&"-rotate-90")}/>标签<span className="ml-auto text-sm">+</span></button>
           {labelsOpen&&labels.map(l=>(
-            <button key={l.key} onClick={()=>{setView({type:"label",key:l.key,name:l.name});setSelected(null);}}
+            <button key={l.key} onClick={()=>navigate({type:"label",key:l.key,name:l.name})}
               className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",view.type==="label"&&view.key===l.key&&"bg-muted font-medium")}>
               <span className="size-2 rounded-full" style={{background:l.color}}/><span className="flex-1 text-left">{l.name}</span>
               {l.count>0&&<span className="text-xs text-muted-foreground">{l.count}</span>}
             </button>))}
         </>)}
       </ScrollArea>
-      <button className="flex items-center gap-1 border-t px-3 py-2.5 text-sm text-muted-foreground hover:bg-muted" onClick={()=>setCollapsed(!collapsed)}>
-        <ChevronLeft className={cn("size-4 transition-transform",collapsed&&"rotate-180")}/>{!collapsed&&"收起导航栏"}
+      <button className={cn("items-center gap-1 border-t px-3 py-2.5 text-sm text-muted-foreground hover:bg-muted",mobile?"hidden":"flex")} onClick={()=>setCollapsed(!collapsed)}>
+        <ChevronLeft className={cn("size-4 transition-transform",isCollapsed&&"rotate-180")}/>{!isCollapsed&&"收起导航栏"}
       </button>
-    </aside>
+    </>);};
 
-    <section className="flex w-96 shrink-0 flex-col border-r">
+  return(
+  <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+    <aside className={cn("hidden shrink-0 flex-col border-r transition-all md:flex",collapsed?"w-16":"w-60")}>
+      {navContent(false)}
+    </aside>
+    {drawerOpen&&(
+      <div className="fixed inset-0 z-50 md:hidden">
+        <div className="absolute inset-0 bg-black/40" onClick={()=>setDrawerOpen(false)}/>
+        <aside className="absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-background shadow-xl">
+          {navContent(true)}
+        </aside>
+      </div>)}
+
+    <section className="flex w-full min-w-0 flex-1 flex-col md:w-96 md:flex-none md:shrink-0 md:border-r">
+      <div className="flex items-center gap-2 border-b px-3 py-2 md:hidden">
+        <Button variant="ghost" size="icon-sm" aria-label="打开导航" onClick={()=>setDrawerOpen(true)}><Menu className="size-5"/></Button>
+        <span className="flex-1 truncate font-semibold">{view.name}</span>
+        <Button size="sm" onClick={()=>setComposeOpen(true)}><PenLine className="size-4"/>写邮件</Button>
+      </div>
       <div className="flex items-center gap-2 border-b p-3">
         <div className="relative flex-1">
           <Search className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"/>
@@ -120,7 +141,7 @@ export default function MailPage(){
         </DropdownMenu>
       </div>
       <div className="flex items-center gap-1 border-b px-3 py-2">
-        <h1 className="text-base font-semibold">{view.name}</h1>
+        <h1 className="hidden text-base font-semibold md:block">{view.name}</h1>
         <Button variant="ghost" size="icon-sm" aria-label="刷新" onClick={()=>{load();refreshMeta();}}><RefreshCw className={cn("size-4",loading&&"animate-spin")}/></Button>
         <Button variant="ghost" size="icon-sm" aria-label="更多"><MoreHorizontal className="size-4"/></Button>
         <Tabs value={tab} onValueChange={v=>setTab(String(v))} className="ml-auto">
@@ -146,12 +167,13 @@ export default function MailPage(){
       </ScrollArea>
     </section>
 
-    <main className="flex min-w-0 flex-1 flex-col">
+    <main className={cn("min-w-0 flex-1 flex-col bg-background",selected?"fixed inset-0 z-40 flex md:static md:z-auto":"hidden md:flex")}>
       {!selected?(
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground">
           <Mail className="size-12 stroke-1"/><p className="text-sm">选择一封邮件以查看详情</p>
         </div>):(<>
-        <div className="flex items-center gap-1 border-b px-4 py-2">
+        <div className="flex flex-wrap items-center gap-1 border-b px-2 py-2 md:px-4">
+          <Button variant="ghost" size="sm" className="md:hidden" onClick={()=>setSelected(null)}><ArrowLeft className="size-4"/>返回</Button>
           <Button variant="ghost" size="sm" onClick={()=>act(async()=>{setSelected(await api.patch(selected.id,{is_starred:!selected.is_starred}));})}>
             <Star className={cn("size-4",selected.is_starred&&"fill-amber-400 text-amber-400")}/>{selected.is_starred?"取消星标":"星标"}</Button>
           <Button variant="ghost" size="sm" onClick={()=>act(async()=>{await api.patch(selected.id,{is_read:!selected.is_read});setSelected(null);})}>
@@ -162,7 +184,7 @@ export default function MailPage(){
           <Button variant="ghost" size="sm" className="text-destructive" onClick={()=>act(async()=>{await api.remove(selected.id);setSelected(null);})}>
             <Trash2 className="size-4"/>{selected.folder==="trash"?"彻底删除":"删除"}</Button>
         </div>
-        <ScrollArea className="flex-1"><div className="mx-auto max-w-3xl px-6 py-6">
+        <ScrollArea className="flex-1"><div className="mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
           <h2 className="text-xl font-semibold">{selected.subject||"（无主题）"}</h2>
           <div className="mt-4 flex items-center gap-3">
             <Avatar><AvatarFallback>{selected.from_name.slice(0,1)}</AvatarFallback></Avatar>
@@ -178,7 +200,7 @@ export default function MailPage(){
     </main>
 
     <Dialog open={composeOpen} onOpenChange={setComposeOpen}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader><DialogTitle>写邮件</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <Input placeholder="收件人" value={form.to_addr} onChange={e=>setForm({...form,to_addr:e.target.value})}/>
