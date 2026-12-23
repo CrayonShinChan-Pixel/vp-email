@@ -57,6 +57,11 @@ pnpm dev
 | `DNS_SERVER` | `8.8.4.4,9.9.9.9` | DNS 查询服务器（TCP 53） |
 | `SMTP_RELAY_HOST` | 空 | **仅供本地测试**：`host:port`，发信直投该地址而不是查 MX；生产不要设置 |
 | `DOH_INSECURE` | 空 | `1` 时 DoH 回退不校验证书（仅沙箱代理 MITM 时需要，生产不要设置） |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 空 | Google OAuth 应用凭据，配置后才能用 Google 登录接入 Gmail |
+| `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` | 空 | Microsoft OAuth 应用凭据，配置后才能用 Microsoft 登录接入 Outlook |
+| `MICROSOFT_TENANT` | `common` | Microsoft 租户（common=多租户+个人账户） |
+| `OAUTH_REDIRECT_BASE` | `http://127.0.0.1:8787` | OAuth 回调地址前缀，回调为 `{前缀}/api/oauth/{google\|microsoft}/callback`，部署时设为后端公网地址 |
+| `OAUTH_FRONTEND_BASE` | `http://127.0.0.1:3000` | OAuth 完成后跳回的前端地址 |
 
 ## 使用流程（真邮箱）
 
@@ -100,6 +105,9 @@ pnpm dev
 | POST | `/api/domains/{id}/verify` | 实际查 DNS，逐条返回期望/查到/是否生效 |
 | GET/POST | `/api/accounts` | 账号列表 / 创建账号 `{domain_id, local_part, password}` |
 | POST | `/api/accounts/external` | 接入外部邮箱 `{provider, address, password, imap_host, imap_port, imap_ssl, smtp_host, smtp_port, smtp_security}`；先验证 IMAP 登录，成功后自动同步 |
+| GET | `/api/oauth/status` | Google/Microsoft OAuth 是否已配置、回调地址、未配置时的注册提示 |
+| GET | `/api/oauth/{google\|microsoft}/start` | 生成授权 URL（授权码流程 + PKCE，state 防 CSRF）；未配置凭据返回明确提示 |
+| GET | `/api/oauth/{google\|microsoft}/callback?code=&state=` | 授权回调：换 token、建账号、自动同步，跳回前端显示成功/失败 |
 | POST | `/api/accounts/{id}/sync` | 手动同步外部账号收件箱最近 50 封（按 Message-ID/UID 去重） |
 | DELETE | `/api/accounts/{id}` | 删除账号（连同其邮件；外部账号连同同步邮件一起删） |
 | GET | `/api/emails?account_id=&folder=&label=&starred=&unread=&q=` | 邮件列表（筛选/搜索） |
@@ -131,9 +139,57 @@ pnpm dev
   `MAIL_SECRET`；未设置时在数据库同目录生成 `.mail-secret`（0600）。注意：密钥文件和数据库
   放在同一台机器上，加密主要防数据库文件单独泄露；生产环境建议用 `MAIL_SECRET` 并妥善保管，
   两者都丢了已接入账号需要重新接入。`MAIL_TLS_INSECURE=1` 仅供本地自签证书测试，生产不要开。
-- **OAuth2 未实现**：Gmail/Outlook 目前用应用专用密码/应用密码接入。OAuth 接入需要先在
-  Google/Microsoft 注册应用拿 client id/secret、做授权跳转与 token 刷新，后续可在此基础上加
-  （IMAP/SMTP 的 XOAUTH2 认证），这一版不要假装支持。
+- **OAuth2 登录接入（Gmail / Outlook）**：设置弹窗点「用 Google 登录」/「用 Microsoft 登录」
+  走授权码流程 + PKCE，回来自动建账号并同步；IMAP 用 `AUTHENTICATE XOAUTH2`、SMTP 提交用
+  `AUTH XOAUTH2`，access_token 过期自动用 refresh_token 刷新，刷新失败会提示重新授权。
+  access/refresh token 同样 AES-256-GCM 加密存储。QQ/163 没有公开的 OAuth 邮箱接入，
+  这两家仍用授权码，界面已注明。OAuth 需要你自己先注册应用拿凭据（见下节），
+  未配置时界面和 API 都会明确提示，不会假装能直接登录。
+
+## OAuth 登录接入（Gmail / Outlook）配置
+
+OAuth 必须用你自己注册的应用凭据，代码里没有内置 client id/secret。
+
+### Google（Gmail）
+
+1. [Google Cloud Console](https://console.cloud.google.com/) 建项目，启用 **Gmail API**。
+2. 「OAuth 同意屏幕」填应用信息；测试阶段把你的 Gmail 加为测试用户
+   （`https://mail.google.com/` 是受限 scope，正式对外发布需要 Google 审核，
+   自己用加测试用户即可）。
+3. 「凭据」→ 创建 OAuth 客户端 ID → 类型选 **Web 应用**，
+   授权重定向 URI 填 `{OAUTH_REDIRECT_BASE}/api/oauth/google/callback`
+   （本地默认 `http://127.0.0.1:8787/api/oauth/google/callback`）。
+4. 把 client id/secret 设到后端环境变量 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` 并重启后端。
+5. 设置弹窗点「用 Google 登录」，授权后自动接入并同步。
+   Scope：`https://mail.google.com/ openid email`（IMAP/SMTP XOAUTH2 需要 mail.google.com）。
+
+### Microsoft（Outlook）
+
+1. [Azure 门户](https://portal.azure.com/) → Microsoft Entra ID → 应用注册 → 新注册，
+   账户类型选「任何组织目录中的帐户和个人 Microsoft 帐户」。
+2. 身份验证 → 添加平台 → Web，重定向 URI 填
+   `{OAUTH_REDIRECT_BASE}/api/oauth/microsoft/callback`
+   （本地默认 `http://127.0.0.1:8787/api/oauth/microsoft/callback`）。
+3. API 权限 → 添加权限 → Office 365 Exchange Online → 委派权限：
+   `IMAP.AccessAsUser.All`、`SMTP.Send`（openid/email/offline_access 授权时自动带）。
+4. 证书和密码 → 新建客户端密码；把应用程序（客户端）ID 和密码值设到后端环境变量
+   `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` 并重启（租户默认 `common`，
+   可用 `MICROSOFT_TENANT` 改）。
+5. 设置弹窗点「用 Microsoft 登录」，授权后自动接入并同步。
+
+### 说明与限制
+
+- 回调地址必须与注册应用时填的完全一致；部署到公网时把 `OAUTH_REDIRECT_BASE`
+  设为后端公网地址（Google 要求 https，localhost/127.0.0.1 例外），
+  `OAUTH_FRONTEND_BASE` 设为前端地址。
+- 只同步 INBOX 最近 50 封、不回写已读/删除到外部服务器、附件只存元信息，
+  与授权码接入一致。refresh_token 被撤销/过期时同步和发信会报错并提示重新授权，
+  重新点登录即可更新令牌（同邮箱 OAuth 账号会复用，不会重复建）。
+- 本地测试覆盖（生产不要设置）：`GOOGLE_AUTH_ENDPOINT` / `GOOGLE_TOKEN_ENDPOINT` /
+  `GOOGLE_USERINFO_ENDPOINT` / `MICROSOFT_AUTH_ENDPOINT` / `MICROSOFT_TOKEN_ENDPOINT`
+  可把 OAuth 端点指向本地假服务器；`GOOGLE_IMAP_HOST` 等
+  `GOOGLE_/MICROSOFT_IMAP_HOST|PORT|SSL`、`GOOGLE_/MICROSOFT_SMTP_HOST|PORT|SECURITY`
+  可覆盖 OAuth 账号的 IMAP/SMTP 服务器（默认真实预设）。
 
 ## 未实现
 

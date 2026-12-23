@@ -34,7 +34,10 @@ export interface Account {
   imap_host: string; imap_port: number; imap_ssl: boolean;
   smtp_host: string; smtp_port: number; smtp_security: string;
   last_sync_at: string; last_sync_error: string;
+  auth_type: string; // password|oauth
 }
+export interface OAuthProviderStatus { provider: string; name: string; configured: boolean; redirect_uri: string; hint: string }
+export interface OAuthStatus { google: OAuthProviderStatus; microsoft: OAuthProviderStatus }
 export interface SyncResult { fetched: number; inserted: number; skipped: number }
 export interface CreateExternalReq {
   provider: string; address: string; password: string; username?: string;
@@ -96,4 +99,7 @@ export const api = {
       "/api/accounts/external", { method: "POST", body: JSON.stringify(body) }),
   syncAccount: (id: string) =>
     req<SyncResult>(`/api/accounts/${id}/sync`, { method: "POST", body: "{}" }),
+  oauthStatus: () => req<OAuthStatus>("/api/oauth/status"),
+  oauthStart: (provider: string) =>
+    req<{ url: string }>(`/api/oauth/${provider}/start`),
 };

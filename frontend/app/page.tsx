@@ -12,7 +12,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { api, type Account, type Domain, type Email, type FolderInfo, type LabelInfo, type VerifyItem } from "@/lib/api";
+import { api, type Account, type Domain, type Email, type FolderInfo, type LabelInfo, type OAuthStatus, type VerifyItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const ICONS: Record<string, React.ReactNode> = {
@@ -67,6 +67,8 @@ export default function MailPage(){
   const [extForm,setExtForm]=useState({address:"",password:"",imap_host:PROVIDERS.qq.imap_host,imap_port:"993",imap_ssl:true,smtp_host:PROVIDERS.qq.smtp_host,smtp_port:"465",smtp_security:"ssl"});
   const [extBusy,setExtBusy]=useState(false);
   const [syncingId,setSyncingId]=useState("");
+  const [oauthStatus,setOauthStatus]=useState<OAuthStatus|null>(null);
+  const [oauthBusy,setOauthBusy]=useState("");
   const currentAccount=accounts.find(a=>a.id===accountId);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
@@ -75,6 +77,17 @@ export default function MailPage(){
   useEffect(()=>{refreshMeta();},[refreshMeta]);
   useEffect(()=>{if(!accountId&&accounts.length>0){setAccountId((accounts.find(a=>!a.is_demo)??accounts[0]).id);}},[accounts,accountId]);
   useEffect(()=>{const t=setTimeout(load,query?300:0);return()=>clearTimeout(t);},[load,query]);
+  useEffect(()=>{if(settingsOpen){api.oauthStatus().then(setOauthStatus).catch(()=>setOauthStatus(null));}},[settingsOpen]);
+  useEffect(()=>{const params=new URLSearchParams(window.location.search);const oauth=params.get("oauth");if(!oauth)return;
+    if(oauth==="success"){const address=params.get("address")??"";const inserted=params.get("inserted");const message=params.get("message");
+      setSettingsMsg(message??`OAuth 登录成功，${address} 已接入，同步了 ${inserted??"0"} 封新邮件。`);
+      const accountIdParam=params.get("account_id");if(accountIdParam)setAccountId(accountIdParam);
+    }else{setSettingsMsg(`OAuth 登录失败：${params.get("message")??"未知错误"}`);}
+    setSettingsOpen(true);
+    window.history.replaceState(null,"",window.location.pathname);
+    refreshMeta();load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[]);
   const labelMap=useMemo(()=>Object.fromEntries(labels.map(l=>[l.key,l])),[labels]);
   async function act(fn:()=>Promise<unknown>){await fn();await Promise.all([load(),refreshMeta()]);}
   async function openEmail(e:Email){setSelected(e);if(!e.is_read){const u=await api.patch(e.id,{is_read:true}).catch(()=>e);setSelected(u);setEmails(xs=>xs.map(x=>x.id===e.id?u:x));refreshMeta();}}
@@ -85,6 +98,7 @@ export default function MailPage(){
   function pickProvider(key:string){setExtProvider(key);const p=PROVIDERS[key];setExtForm(f=>({...f,imap_host:p.imap_host,imap_port:String(p.imap_port),imap_ssl:p.imap_ssl,smtp_host:p.smtp_host,smtp_port:String(p.smtp_port),smtp_security:p.smtp_security}));}
   async function addExternal(){setExtBusy(true);try{const r=await api.createExternalAccount({provider:extProvider,address:extForm.address.trim(),password:extForm.password,imap_host:extForm.imap_host.trim(),imap_port:Number(extForm.imap_port)||993,imap_ssl:extForm.imap_ssl,smtp_host:extForm.smtp_host.trim(),smtp_port:Number(extForm.smtp_port)||465,smtp_security:extForm.smtp_security});setExtForm(f=>({...f,password:""}));setAccountId(r.account.id);setSettingsMsg(r.sync?`外部邮箱 ${r.account.address} 已接入，同步了 ${r.sync.inserted} 封新邮件（共拉取 ${r.sync.fetched} 封）。`:`外部邮箱 ${r.account.address} 已接入，但首次同步失败：${r.sync_error}`);await refreshMeta();await load();}catch(e){setSettingsMsg(e instanceof Error?`接入失败：${e.message}`:"接入失败");}setExtBusy(false);}
   async function syncExternal(id:string){setSyncingId(id);try{const r=await api.syncAccount(id);setSettingsMsg(`同步完成：拉取 ${r.fetched} 封，新增 ${r.inserted} 封，跳过已存在 ${r.skipped} 封。`);await Promise.all([load(),refreshMeta()]);}catch(e){setSettingsMsg(e instanceof Error?`同步失败：${e.message}`:"同步失败");}setSyncingId("");}
+  async function oauthLogin(provider:string){setOauthBusy(provider);try{const r=await api.oauthStart(provider);window.location.href=r.url;}catch(e){setSettingsMsg(e instanceof Error?e.message:"OAuth 登录失败");setOauthBusy("");}}
   async function verifyDomain(id:string){setSettingsMsg("正在查 DNS…");try{const r=await api.verifyDomain(id);setVerifyResults(v=>({...v,[id]:r}));setSettingsMsg(r.every(x=>x.ok)?"全部解析已生效，可以正常收发信了。":"还有记录未生效，解析生效需要时间，稍后再验证。");}catch(e){setSettingsMsg(e instanceof Error?e.message:"验证失败");}}
 
   const navContent=(mobile:boolean)=>{
@@ -107,7 +121,7 @@ export default function MailPage(){
             <DropdownMenuContent>
               {accounts.map(a=>(
                 <DropdownMenuItem key={a.id} onClick={()=>{setAccountId(a.id);setSelected(null);setDrawerOpen(false);}}>
-                  {a.id===accountId&&<Check className="size-3.5"/>}{a.address}{a.is_demo&&<span className="text-xs text-muted-foreground">演示</span>}{a.kind==="external"&&<span className="text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}</span>}
+                  {a.id===accountId&&<Check className="size-3.5"/>}{a.address}{a.is_demo&&<span className="text-xs text-muted-foreground">演示</span>}{a.kind==="external"&&<span className="text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}{a.auth_type==="oauth"?" OAuth":""}</span>}
                 </DropdownMenuItem>))}
               <DropdownMenuItem onClick={()=>{setDrawerOpen(false);setSettingsOpen(true);}}><Plus className="size-3.5"/>添加域名 / 接入外部邮箱</DropdownMenuItem>
             </DropdownMenuContent>
@@ -313,7 +327,21 @@ export default function MailPage(){
           </section>
           <section>
             <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>接入外部邮箱</h3>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("google")}>
+                {oauthBusy==="google"?"跳转中…":"用 Google 登录（Gmail）"}</Button>
+              <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("microsoft")}>
+                {oauthBusy==="microsoft"?"跳转中…":"用 Microsoft 登录（Outlook）"}</Button>
+            </div>
+            {oauthStatus&&(!oauthStatus.google.configured||!oauthStatus.microsoft.configured)&&(
+              <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+                {!oauthStatus.google.configured&&<p>Google OAuth 未配置：{oauthStatus.google.hint}</p>}
+                {!oauthStatus.microsoft.configured&&<p>Microsoft OAuth 未配置：{oauthStatus.microsoft.hint}</p>}
+              </div>)}
+            {oauthStatus&&oauthStatus.google.configured&&oauthStatus.microsoft.configured&&(
+              <p className="mt-2 text-xs text-muted-foreground">Google / Microsoft OAuth 已配置，点上方按钮跳转授权，回来自动同步。回调地址：{oauthStatus.google.redirect_uri} / {oauthStatus.microsoft.redirect_uri}</p>)}
+            <p className="mt-2 text-xs text-muted-foreground">QQ 邮箱和 163 邮箱没有公开的 OAuth 邮箱接入，请用下方授权码方式接入。</p>
+            <div className="mt-3 flex flex-wrap gap-2">
               {["outlook","gmail","qq","163","custom"].map(key=>{const p=PROVIDERS[key];return (
                 <Button key={key} size="sm" variant={extProvider===key?"default":"outline"} onClick={()=>pickProvider(key)}>{p.name}</Button>);})}
             </div>
@@ -350,7 +378,7 @@ export default function MailPage(){
                   <span className="min-w-0 flex-1">
                     <span className="block truncate">{a.address}
                       {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
-                      {a.kind==="external"&&<span className="ml-2 text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}邮箱</span>}
+                      {a.kind==="external"&&<span className="ml-2 text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}邮箱{a.auth_type==="oauth"?"（OAuth 登录）":""}</span>}
                     </span>
                     {a.kind==="external"&&a.last_sync_error&&<span className="block truncate text-xs text-destructive">上次同步失败：{a.last_sync_error}</span>}
                     {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}

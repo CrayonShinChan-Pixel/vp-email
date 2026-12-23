@@ -87,6 +87,7 @@ struct Account {
     smtp_security: String, // ssl|starttls|none
     last_sync_at: String,
     last_sync_error: String,
+    auth_type: String, // password|oauth
 }
 
 #[derive(Deserialize, Default)]
@@ -186,6 +187,22 @@ fn init_db(conn: &Connection) {
             conn.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {col} {def}")).unwrap();
         }
     }
+    // OAuth 接入：accounts 扩展列 + state 存储（防 CSRF，含 PKCE verifier）
+    for (col, def) in [
+        ("auth_type", "TEXT NOT NULL DEFAULT 'password'"),
+        ("oauth_access_token_enc", "TEXT NOT NULL DEFAULT ''"),
+        ("oauth_refresh_token_enc", "TEXT NOT NULL DEFAULT ''"),
+        ("oauth_expires_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(conn, "accounts", col) {
+            conn.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {col} {def}")).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS oauth_states(
+            state TEXT PRIMARY KEY, provider TEXT NOT NULL,
+            code_verifier TEXT NOT NULL, created_at INTEGER NOT NULL);",
+    ).unwrap();
     for (col, def) in [("message_id", "TEXT NOT NULL DEFAULT ''"), ("ext_uid", "TEXT NOT NULL DEFAULT ''")] {
         if !column_exists(conn, "emails", col) {
             conn.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {col} {def}")).unwrap();
@@ -360,7 +377,7 @@ async fn verify_domain(State(db): State<Db>, Path(id): Path<String>) -> Result<J
 }
 
 // ---------- 账号 ----------
-const ACCOUNT_COLS: &str = "id,domain_id,address,is_demo,created_at,kind,provider,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,last_sync_at,last_sync_error";
+const ACCOUNT_COLS: &str = "id,domain_id,address,is_demo,created_at,kind,provider,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,last_sync_at,last_sync_error,auth_type";
 fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
     Ok(Account {
         id: r.get(0)?, domain_id: r.get(1)?, address: r.get(2)?,
@@ -369,12 +386,14 @@ fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
         imap_port: r.get::<_, i64>(8)? as u16, imap_ssl: r.get::<_, i64>(9)? != 0,
         smtp_host: r.get(10)?, smtp_port: r.get::<_, i64>(11)? as u16,
         smtp_security: r.get(12)?, last_sync_at: r.get(13)?, last_sync_error: r.get(14)?,
+        auth_type: r.get(15)?,
     })
 }
 fn local_account(id: String, domain_id: Option<String>, address: String, created_at: String) -> Account {
     Account { id, domain_id, address, is_demo: false, created_at, kind: "local".into(), provider: String::new(),
         imap_host: String::new(), imap_port: 993, imap_ssl: true, smtp_host: String::new(), smtp_port: 465,
-        smtp_security: "ssl".into(), last_sync_at: String::new(), last_sync_error: String::new() }
+        smtp_security: "ssl".into(), last_sync_at: String::new(), last_sync_error: String::new(),
+        auth_type: "password".into() }
 }
 async fn list_accounts(State(db): State<Db>) -> Json<Vec<Account>> {
     let conn = db.lock().unwrap();
@@ -1040,6 +1059,8 @@ struct ExternalConfig {
     smtp_host: String,
     smtp_port: u16,
     smtp_security: String, // ssl|starttls|none
+    auth_type: String, // password|oauth
+    oauth_token: String, // auth_type=oauth 时的 access_token（已确保未过期）
 }
 #[derive(Deserialize)]
 struct CreateExternalReq {
@@ -1113,13 +1134,13 @@ fn decrypt_secret(stored: &str) -> Result<String, String> {
 }
 fn load_external_config(conn: &Connection, account_id: &str) -> Option<ExternalConfig> {
     let row = conn.query_row(
-        "SELECT address,ext_username,ext_password_enc,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,kind FROM accounts WHERE id=?1",
+        "SELECT address,ext_username,ext_password_enc,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,kind,auth_type FROM accounts WHERE id=?1",
         params![account_id],
         |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?,
-            r.get::<_, String>(9)?,
+            r.get::<_, String>(9)?, r.get::<_, String>(10)?,
         )),
     ).ok()?;
     if row.9 != "external" { return None; }
@@ -1130,6 +1151,7 @@ fn load_external_config(conn: &Connection, account_id: &str) -> Option<ExternalC
         password: decrypt_secret(&row.2).unwrap_or_default(),
         imap_host: row.3, imap_port: row.4 as u16, imap_ssl: row.5 != 0,
         smtp_host: row.6, smtp_port: row.7 as u16, smtp_security: row.8,
+        auth_type: row.10, oauth_token: String::new(),
     })
 }
 
@@ -1261,8 +1283,35 @@ async fn imap_connect(cfg: &ExternalConfig) -> Result<ImapSession, String> {
     if !(greeting.starts_with("* OK") || greeting.starts_with("* PREAUTH")) {
         return Err(format!("IMAP 服务器问候异常: {}", greeting.trim()));
     }
-    let resp = session.cmd(&format!("LOGIN {} {}", imap_quote(&cfg.username), imap_quote(&cfg.password))).await?;
-    ImapSession::check_ok(&resp, "IMAP 登录")?;
+    if cfg.auth_type == "oauth" {
+        // XOAUTH2: base64("user=<邮箱>\x01auth=Bearer <token>\x01\x01")
+        let xoauth = B64.encode(format!("user={}\x01auth=Bearer {}\x01\x01", cfg.username, cfg.oauth_token));
+        session.tag += 1;
+        let tag = format!("a{:03}", session.tag);
+        session.writer.write_all(format!("{tag} AUTHENTICATE XOAUTH2 {xoauth}\r\n").as_bytes()).await
+            .map_err(|e| format!("发送 IMAP 命令失败: {e}"))?;
+        let mut lines = Vec::new();
+        loop {
+            let raw = session.read_line().await?;
+            let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+            if line.starts_with("+ ") {
+                // 服务器回错误挑战（base64 JSON），按协议回空行再读 tagged 结果
+                session.writer.write_all(b"\r\n").await
+                    .map_err(|e| format!("发送 IMAP 命令失败: {e}"))?;
+                lines.push(line);
+                continue;
+            }
+            let done = line.starts_with(&format!("{tag} "));
+            lines.push(line);
+            if done { break; }
+        }
+        let resp = ImapResponse { lines, literal: None };
+        ImapSession::check_ok(&resp, "IMAP OAuth 登录")
+            .map_err(|e| format!("{e}（OAuth 令牌可能已失效，请在设置里重新授权）"))?;
+    } else {
+        let resp = session.cmd(&format!("LOGIN {} {}", imap_quote(&cfg.username), imap_quote(&cfg.password))).await?;
+        ImapSession::check_ok(&resp, "IMAP 登录")?;
+    }
     // 163/QQ 要求登录后发 ID 命令，否则后续命令可能被拒；失败不致命
     let _ = session.cmd("ID (\"name\" \"vp-email\" \"version\" \"1.0\" \"vendor\" \"vp-email\")").await;
     Ok(session)
@@ -1332,10 +1381,7 @@ fn mail_date(raw: &[u8], internaldate: &str) -> String {
     Utc::now().to_rfc3339()
 }
 async fn sync_external(db: &Db, account_id: &str) -> Result<SyncResult, String> {
-    let cfg = {
-        let conn = db.lock().unwrap();
-        load_external_config(&conn, account_id).ok_or("不是外部邮箱账号")?
-    };
+    let cfg = resolve_external_config(db, account_id).await?;
     let result = async {
         let (uidvalidity, mails) = imap_fetch_recent(&cfg, 50).await?;
         let mut result = SyncResult { fetched: mails.len(), inserted: 0, skipped: 0 };
@@ -1419,6 +1465,7 @@ async fn create_external_account(State(db): State<Db>, Json(req): Json<CreateExt
         imap_host: req.imap_host.trim().to_string(), imap_port: req.imap_port, imap_ssl: req.imap_ssl,
         smtp_host: req.smtp_host.trim().to_string(), smtp_port: req.smtp_port,
         smtp_security: req.smtp_security.clone(),
+        auth_type: "password".into(), oauth_token: String::new(),
     };
     // 先验证 IMAP 登录 + 打开收件箱，失败把真实错误返回，不创建账号
     {
@@ -1532,16 +1579,32 @@ async fn smtp_auth_and_send(
             writer.write_all($c.as_bytes()).await.map_err(|e| format!("发送 SMTP 命令失败: {e}"))?
         };
     }
-    cmd!("AUTH LOGIN\r\n");
-    let (code, text) = smtp_read_reply(reader).await?;
-    if code != 334 { return Err(format!("SMTP 认证不被接受: {text}")); }
-    cmd!(format!("{}\r\n", B64.encode(cfg.username.as_bytes())));
-    let (code, text) = smtp_read_reply(reader).await?;
-    if code != 334 { return Err(format!("SMTP 认证失败（用户名）: {text}")); }
-    cmd!(format!("{}\r\n", B64.encode(cfg.password.as_bytes())));
-    let (code, text) = smtp_read_reply(reader).await?;
-    if code != 235 {
-        return Err(format!("SMTP 认证失败，请确认授权码/应用专用密码正确: {text}"));
+    if cfg.auth_type == "oauth" {
+        // AUTH XOAUTH2 + 初始响应 base64("user=<邮箱>\x01auth=Bearer <token>\x01\x01")
+        let xoauth = B64.encode(format!("user={}\x01auth=Bearer {}\x01\x01", cfg.username, cfg.oauth_token));
+        cmd!(format!("AUTH XOAUTH2 {xoauth}\r\n"));
+        let (mut code, mut text) = smtp_read_reply(reader).await?;
+        if code == 334 {
+            // 服务器回错误挑战，按协议回空行再读最终结果
+            cmd!("\r\n");
+            let (c, t) = smtp_read_reply(reader).await?;
+            code = c; text = t;
+        }
+        if code != 235 {
+            return Err(format!("SMTP OAuth 认证失败，令牌可能已失效，请重新授权: {text}"));
+        }
+    } else {
+        cmd!("AUTH LOGIN\r\n");
+        let (code, text) = smtp_read_reply(reader).await?;
+        if code != 334 { return Err(format!("SMTP 认证不被接受: {text}")); }
+        cmd!(format!("{}\r\n", B64.encode(cfg.username.as_bytes())));
+        let (code, text) = smtp_read_reply(reader).await?;
+        if code != 334 { return Err(format!("SMTP 认证失败（用户名）: {text}")); }
+        cmd!(format!("{}\r\n", B64.encode(cfg.password.as_bytes())));
+        let (code, text) = smtp_read_reply(reader).await?;
+        if code != 235 {
+            return Err(format!("SMTP 认证失败，请确认授权码/应用专用密码正确: {text}"));
+        }
     }
     cmd!(format!("MAIL FROM:<{}>\r\n", msg.from_addr));
     let (code, text) = smtp_read_reply(reader).await?;
@@ -1560,6 +1623,371 @@ async fn smtp_auth_and_send(
     if code != 250 { return Err(format!("对方未接受邮件: {text}")); }
     let _ = writer.write_all(b"QUIT\r\n").await;
     Ok(())
+}
+
+// ---------- OAuth 接入（Google Gmail / Microsoft Outlook） ----------
+// 授权码流程 + PKCE；IMAP/SMTP 走 XOAUTH2。QQ/163 无公开 OAuth 邮箱接入，仍用授权码。
+// 应用凭据走环境变量，未配置时明确提示注册步骤，不假装能登录。
+struct OAuthProvider {
+    key: &'static str,        // google|microsoft（URL 路径）
+    account_provider: &'static str, // gmail|outlook（accounts.provider）
+    name: &'static str,
+    client_id: String,
+    client_secret: String,
+    auth_endpoint: String,
+    token_endpoint: String,
+    userinfo_endpoint: String, // google 用；microsoft 从 id_token 取邮箱
+    scope: String,
+    imap_host: String, imap_port: u16, imap_ssl: bool,
+    smtp_host: String, smtp_port: u16, smtp_security: String,
+    setup_hint: &'static str,
+}
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
+fn oauth_redirect_base() -> String {
+    env_or("OAUTH_REDIRECT_BASE", "http://127.0.0.1:8787").trim_end_matches('/').to_string()
+}
+fn oauth_frontend_base() -> String {
+    env_or("OAUTH_FRONTEND_BASE", "http://127.0.0.1:3000").trim_end_matches('/').to_string()
+}
+fn oauth_provider(key: &str) -> Option<OAuthProvider> {
+    match key {
+        "google" => Some(OAuthProvider {
+            key: "google", account_provider: "gmail", name: "Google",
+            client_id: env_or("GOOGLE_CLIENT_ID", ""),
+            client_secret: env_or("GOOGLE_CLIENT_SECRET", ""),
+            auth_endpoint: env_or("GOOGLE_AUTH_ENDPOINT", "https://accounts.google.com/o/oauth2/v2/auth"),
+            token_endpoint: env_or("GOOGLE_TOKEN_ENDPOINT", "https://oauth2.googleapis.com/token"),
+            userinfo_endpoint: env_or("GOOGLE_USERINFO_ENDPOINT", "https://openidconnect.googleapis.com/v1/userinfo"),
+            scope: "https://mail.google.com/ openid email".into(),
+            imap_host: env_or("GOOGLE_IMAP_HOST", "imap.gmail.com"),
+            imap_port: env_or("GOOGLE_IMAP_PORT", "993").parse().unwrap_or(993),
+            imap_ssl: env_or("GOOGLE_IMAP_SSL", "1") != "0",
+            smtp_host: env_or("GOOGLE_SMTP_HOST", "smtp.gmail.com"),
+            smtp_port: env_or("GOOGLE_SMTP_PORT", "465").parse().unwrap_or(465),
+            smtp_security: env_or("GOOGLE_SMTP_SECURITY", "ssl"),
+            setup_hint: "先去 Google Cloud Console 建项目 → 启用 Gmail API → OAuth 同意屏幕 → 凭据里建 OAuth 客户端（Web 应用），把回调地址填进去，再把 GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET 设到后端环境变量后重启。",
+        }),
+        "microsoft" => {
+            let tenant = env_or("MICROSOFT_TENANT", "common");
+            Some(OAuthProvider {
+                key: "microsoft", account_provider: "outlook", name: "Microsoft",
+                client_id: env_or("MICROSOFT_CLIENT_ID", ""),
+                client_secret: env_or("MICROSOFT_CLIENT_SECRET", ""),
+                auth_endpoint: env_or("MICROSOFT_AUTH_ENDPOINT", &format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize")),
+                token_endpoint: env_or("MICROSOFT_TOKEN_ENDPOINT", &format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")),
+                userinfo_endpoint: env_or("MICROSOFT_USERINFO_ENDPOINT", ""),
+                scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access openid email".into(),
+                imap_host: env_or("MICROSOFT_IMAP_HOST", "outlook.office365.com"),
+                imap_port: env_or("MICROSOFT_IMAP_PORT", "993").parse().unwrap_or(993),
+                imap_ssl: env_or("MICROSOFT_IMAP_SSL", "1") != "0",
+                smtp_host: env_or("MICROSOFT_SMTP_HOST", "smtp.office365.com"),
+                smtp_port: env_or("MICROSOFT_SMTP_PORT", "587").parse().unwrap_or(587),
+                smtp_security: env_or("MICROSOFT_SMTP_SECURITY", "starttls"),
+                setup_hint: "先去 Azure 门户 → Microsoft Entra ID → 应用注册 → 新注册（账户类型选多租户+个人账户），添加 Web 平台并填回调地址，API 权限加 Office 365 Exchange Online 的 IMAP.AccessAsUser.All 与 SMTP.Send，建客户端密码，再把 MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET 设到后端环境变量后重启。",
+            })
+        }
+        _ => None,
+    }
+}
+impl OAuthProvider {
+    fn configured(&self) -> bool { !self.client_id.is_empty() && !self.client_secret.is_empty() }
+    fn redirect_uri(&self) -> String { format!("{}/api/oauth/{}/callback", oauth_redirect_base(), self.key) }
+    fn not_configured_msg(&self) -> String {
+        format!("{} OAuth 还没配置应用凭据，不能直接登录。{} 回调地址填：{}", self.name, self.setup_hint, self.redirect_uri())
+    }
+}
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+fn base64url(data: &[u8]) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    URL_SAFE_NO_PAD.encode(data)
+}
+fn random_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    base64url(&bytes)
+}
+async fn oauth_status() -> Json<serde_json::Value> {
+    let one = |key: &str| {
+        let p = oauth_provider(key).unwrap();
+        serde_json::json!({
+            "provider": p.key, "name": p.name, "configured": p.configured(),
+            "redirect_uri": p.redirect_uri(),
+            "hint": if p.configured() { String::new() } else { p.not_configured_msg() },
+        })
+    };
+    Json(serde_json::json!({"google": one("google"), "microsoft": one("microsoft")}))
+}
+async fn oauth_start(State(db): State<Db>, Path(provider): Path<String>) -> Result<Json<serde_json::Value>, ApiErr> {
+    let Some(p) = oauth_provider(&provider) else {
+        return Err(err(StatusCode::NOT_FOUND, "不支持的 OAuth 服务商（只有 google / microsoft；QQ、163 请用授权码接入）"));
+    };
+    if !p.configured() {
+        return Err(err(StatusCode::BAD_REQUEST, &p.not_configured_msg()));
+    }
+    let state = random_token();
+    let verifier = random_token();
+    let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+    {
+        let conn = db.lock().unwrap();
+        // 清理过期 state（10 分钟）
+        conn.execute("DELETE FROM oauth_states WHERE created_at < ?1",
+            params![Utc::now().timestamp() - 600]).unwrap();
+        conn.execute("INSERT INTO oauth_states(state,provider,code_verifier,created_at) VALUES(?1,?2,?3,?4)",
+            params![state, p.key, verifier, Utc::now().timestamp()]).unwrap();
+    }
+    let mut url = format!(
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        p.auth_endpoint, url_encode(&p.client_id), url_encode(&p.redirect_uri()),
+        url_encode(&p.scope), url_encode(&state), url_encode(&challenge),
+    );
+    if p.key == "google" {
+        // 拿 refresh_token 必须 offline + consent
+        url.push_str("&access_type=offline&prompt=consent");
+    }
+    Ok(Json(serde_json::json!({"url": url})))
+}
+fn http_client_for(url: &str) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder();
+    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
+        builder = builder.no_proxy();
+    } else if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if let Ok(pr) = reqwest::Proxy::all(&proxy) { builder = builder.proxy(pr); }
+    }
+    builder.timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())
+}
+async fn oauth_token_request(p: &OAuthProvider, form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
+    let body = form.iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>().join("&");
+    let resp = http_client_for(&p.token_endpoint)?
+        .post(&p.token_endpoint)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send().await.map_err(|e| format!("请求 {} token 端点失败: {e}", p.name))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("读取 token 响应失败: {e}"))?;
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| format!("token 端点返回非 JSON（HTTP {status}）: {}", text.chars().take(200).collect::<String>()))?;
+    if !status.is_success() {
+        let detail = json.get("error_description").and_then(|v| v.as_str())
+            .or_else(|| json.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("未知错误");
+        return Err(format!("{} token 交换失败（HTTP {status}）: {detail}", p.name));
+    }
+    Ok(json)
+}
+fn email_from_id_token(id_token: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let payload = id_token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("email").and_then(|v| v.as_str())
+        .or_else(|| claims.get("preferred_username").and_then(|v| v.as_str()))
+        .map(|s| s.to_lowercase())
+}
+#[derive(Deserialize, Default)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+fn oauth_redirect(params: &[(&str, &str)]) -> axum::response::Redirect {
+    let qs = params.iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>().join("&");
+    axum::response::Redirect::to(&format!("{}/?{qs}", oauth_frontend_base()))
+}
+async fn oauth_callback(
+    State(db): State<Db>, Path(provider): Path<String>, Query(q): Query<OAuthCallbackQuery>,
+) -> axum::response::Redirect {
+    let fail = |msg: String| oauth_redirect(&[("oauth", "error"), ("message", &msg)]);
+    let Some(p) = oauth_provider(&provider) else {
+        return fail("不支持的 OAuth 服务商".into());
+    };
+    if let Some(e) = &q.error {
+        let desc = q.error_description.clone().unwrap_or_default();
+        return fail(format!("{} 授权被拒绝: {e} {desc}", p.name).trim().to_string());
+    }
+    let (Some(code), Some(state)) = (q.code.clone(), q.state.clone()) else {
+        return fail("OAuth 回调缺少 code 或 state".into());
+    };
+    // 校验 state（一次性，10 分钟有效），取回 PKCE verifier
+    let verifier: Option<String> = {
+        let conn = db.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT code_verifier FROM oauth_states WHERE state=?1 AND provider=?2 AND created_at>=?3",
+            params![state, p.key, Utc::now().timestamp() - 600], |r| r.get(0)).ok();
+        conn.execute("DELETE FROM oauth_states WHERE state=?1", params![state]).unwrap();
+        row
+    };
+    let Some(verifier) = verifier else {
+        return fail("OAuth state 校验失败（可能已过期或被篡改），请重新点登录".into());
+    };
+    if !p.configured() {
+        return fail(p.not_configured_msg());
+    }
+    let redirect_uri = p.redirect_uri();
+    let token = match oauth_token_request(&p, &[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", &redirect_uri),
+        ("client_id", &p.client_id),
+        ("client_secret", &p.client_secret),
+        ("code_verifier", &verifier),
+    ]).await {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let access_token = token.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let refresh_token = token.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let expires_in = token.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+    if access_token.is_empty() {
+        return fail(format!("{} token 响应里没有 access_token", p.name));
+    }
+    if refresh_token.is_empty() {
+        return fail(format!("{} 没有返回 refresh_token，无法长期同步；请撤销应用授权后重新登录", p.name));
+    }
+    // 拿邮箱地址：Google 查 userinfo，Microsoft 解析 id_token
+    let email = if p.key == "google" {
+        let resp = http_client_for(&p.userinfo_endpoint)
+            .and_then(|c| Ok(c.get(&p.userinfo_endpoint).header("authorization", format!("Bearer {access_token}"))));
+        match resp {
+            Ok(req) => match req.send().await {
+                Ok(r) => {
+                    let status = r.status();
+                    match r.json::<serde_json::Value>().await {
+                        Ok(j) if status.is_success() => j.get("email").and_then(|v| v.as_str()).map(|s| s.to_lowercase()),
+                        Ok(j) => return fail(format!("获取 Google 邮箱地址失败（HTTP {status}）: {}", j)),
+                        Err(e) => return fail(format!("获取 Google 邮箱地址失败: {e}")),
+                    }
+                }
+                Err(e) => return fail(format!("请求 Google userinfo 失败: {e}")),
+            },
+            Err(e) => return fail(e),
+        }
+    } else {
+        token.get("id_token").and_then(|v| v.as_str()).and_then(email_from_id_token)
+    };
+    let Some(address) = email.filter(|e| e.contains('@')) else {
+        return fail(format!("没能从 {} 拿到邮箱地址", p.name));
+    };
+    // 建账号或更新已有 OAuth 账号的令牌
+    let now = Utc::now().to_rfc3339();
+    let expires_at = Utc::now().timestamp() + expires_in;
+    let account_id = {
+        let conn = db.lock().unwrap();
+        let existing: Option<(String, String, String)> = conn.query_row(
+            "SELECT id,kind,auth_type FROM accounts WHERE lower(address)=?1",
+            params![address], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
+        match existing {
+            Some((id, kind, auth_type)) => {
+                if kind != "external" || auth_type != "oauth" {
+                    return fail(format!("邮箱 {address} 已用其他方式接入，先在设置里删除该账号再用 OAuth 登录"));
+                }
+                conn.execute(
+                    "UPDATE accounts SET provider=?1, imap_host=?2, imap_port=?3, imap_ssl=?4, smtp_host=?5, smtp_port=?6, smtp_security=?7, ext_username=?8, oauth_access_token_enc=?9, oauth_refresh_token_enc=?10, oauth_expires_at=?11 WHERE id=?12",
+                    params![p.account_provider, p.imap_host, p.imap_port as i64, p.imap_ssl as i64,
+                            p.smtp_host, p.smtp_port as i64, p.smtp_security, address,
+                            encrypt_secret(&access_token), encrypt_secret(&refresh_token), expires_at, id],
+                ).unwrap();
+                id
+            }
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO accounts(id,domain_id,address,password_hash,is_demo,created_at,kind,provider,imap_host,imap_port,imap_ssl,smtp_host,smtp_port,smtp_security,ext_username,ext_password_enc,auth_type,oauth_access_token_enc,oauth_refresh_token_enc,oauth_expires_at)
+                     VALUES(?1,NULL,?2,'',0,?3,'external',?4,?5,?6,?7,?8,?9,?10,?2,'','oauth',?11,?12,?13)",
+                    params![id, address, now, p.account_provider, p.imap_host, p.imap_port as i64, p.imap_ssl as i64,
+                            p.smtp_host, p.smtp_port as i64, p.smtp_security,
+                            encrypt_secret(&access_token), encrypt_secret(&refresh_token), expires_at],
+                ).unwrap();
+                id
+            }
+        }
+    };
+    // 自动同步一次，失败也跳回前端并显示真实原因（账号已建好，可重新授权/手动同步）
+    match sync_external(&db, &account_id).await {
+        Ok(r) => oauth_redirect(&[
+            ("oauth", "success"), ("provider", p.key), ("address", &address),
+            ("account_id", &account_id), ("inserted", &r.inserted.to_string()),
+        ]),
+        Err(e) => oauth_redirect(&[
+            ("oauth", "success"), ("provider", p.key), ("address", &address),
+            ("account_id", &account_id),
+            ("message", &format!("账号已接入，但首次同步失败：{e}")),
+        ]),
+    }
+}
+/// 取外部账号配置；OAuth 账号确保 access_token 未过期（过期用 refresh_token 刷新并回存）
+async fn resolve_external_config(db: &Db, account_id: &str) -> Result<ExternalConfig, String> {
+    let (mut cfg, provider_key, access_enc, refresh_enc, expires_at) = {
+        let conn = db.lock().unwrap();
+        let cfg = load_external_config(&conn, account_id).ok_or("不是外部邮箱账号")?;
+        let (provider, access_enc, refresh_enc, expires_at): (String, String, String, i64) = conn.query_row(
+            "SELECT provider,oauth_access_token_enc,oauth_refresh_token_enc,oauth_expires_at FROM accounts WHERE id=?1",
+            params![account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).map_err(|_| "账号不存在".to_string())?;
+        let provider_key = match provider.as_str() {
+            "gmail" => "google",
+            "outlook" => "microsoft",
+            _ => "",
+        };
+        (cfg, provider_key, access_enc, refresh_enc, expires_at)
+    };
+    if cfg.auth_type != "oauth" {
+        return Ok(cfg);
+    }
+    let now = Utc::now().timestamp();
+    if expires_at > now + 60 {
+        cfg.oauth_token = decrypt_secret(&access_enc)
+            .map_err(|e| format!("OAuth 令牌解密失败，请重新授权: {e}"))?;
+        return Ok(cfg);
+    }
+    // 过期（或临近过期）：刷新
+    let Some(p) = oauth_provider(provider_key) else {
+        return Err("OAuth 服务商未知，请重新授权".into());
+    };
+    if !p.configured() {
+        return Err(format!("OAuth 令牌已过期且 {} 应用凭据未配置，无法刷新，请配置后重新授权", p.name));
+    }
+    let refresh_token = decrypt_secret(&refresh_enc)
+        .map_err(|e| format!("OAuth refresh_token 解密失败，请重新授权: {e}"))?;
+    if refresh_token.is_empty() {
+        return Err("没有保存 refresh_token，请重新授权".into());
+    }
+    let token = oauth_token_request(&p, &[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &refresh_token),
+        ("client_id", &p.client_id),
+        ("client_secret", &p.client_secret),
+    ]).await.map_err(|e| format!("OAuth 令牌刷新失败，请重新授权: {e}"))?;
+    let access_token = token.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if access_token.is_empty() {
+        return Err("OAuth 刷新响应里没有 access_token，请重新授权".into());
+    }
+    let expires_in = token.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+    let new_refresh = token.get("refresh_token").and_then(|v| v.as_str()).unwrap_or(&refresh_token).to_string();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE accounts SET oauth_access_token_enc=?1, oauth_refresh_token_enc=?2, oauth_expires_at=?3 WHERE id=?4",
+            params![encrypt_secret(&access_token), encrypt_secret(&new_refresh),
+                    Utc::now().timestamp() + expires_in, account_id],
+        ).unwrap();
+    }
+    cfg.oauth_token = access_token;
+    Ok(cfg)
 }
 
 // ---------- 邮件 API ----------
@@ -1595,7 +2023,7 @@ async fn get_email(State(db): State<Db>, Path(id): Path<String>) -> Result<Json<
 }
 async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Json<Email>, ApiErr> {
     // 发件账号：指定则用它，否则用第一个非演示账号，再否则演示账号
-    let (account_id, from_addr, domain_info, external) = {
+    let (account_id, from_addr, domain_info) = {
         let conn = db.lock().unwrap();
         let row: Option<(String, String, Option<String>)> = match &req.from_account_id {
             Some(id) => conn.query_row(
@@ -1612,9 +2040,32 @@ async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Js
                 "SELECT name,dkim_selector,dkim_private_key FROM domains WHERE id=?1", params![did],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok()
         });
-        // 外部账号：取 SMTP 提交配置（密码解密后使用，不回显）
-        let external = load_external_config(&conn, &account_id);
-        (account_id, from_addr, domain_info, external)
+        (account_id, from_addr, domain_info)
+    };
+    // 外部账号：取 SMTP 提交配置（授权码/token 解密后使用，不回显）；OAuth 过期自动刷新
+    let external = match resolve_external_config(&db, &account_id).await {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            // 不是外部账号时 resolve 返回该错误，忽略走本地发信；OAuth 刷新失败则如实记录
+            if e.contains("重新授权") {
+                let email = Email {
+                    id: uuid::Uuid::new_v4().to_string(), account_id: account_id.clone(),
+                    folder: if req.draft { "drafts".into() } else { "sent".into() },
+                    from_name: "我".into(), from_addr: from_addr.clone(),
+                    to_addr: req.to_addr.clone(), subject: req.subject.clone(), body: req.body.clone(),
+                    html_body: String::new(), attachments: serde_json::json!([]),
+                    snippet: req.body.chars().take(80).collect(),
+                    is_read: true, is_starred: false, labels: vec![],
+                    delivery_status: if req.draft { "draft".into() } else { "failed".into() },
+                    delivery_error: if req.draft { String::new() } else { e },
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                let conn = db.lock().unwrap();
+                insert_email(&conn, &email);
+                return Ok(Json(email));
+            }
+            None
+        }
     };
     let mut email = Email {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1717,6 +2168,9 @@ async fn main() {
         .route("/api/accounts", get(list_accounts).post(create_account))
         .route("/api/accounts/external", axum::routing::post(create_external_account))
         .route("/api/accounts/{id}/sync", axum::routing::post(sync_account))
+        .route("/api/oauth/status", get(oauth_status))
+        .route("/api/oauth/{provider}/start", get(oauth_start))
+        .route("/api/oauth/{provider}/callback", get(oauth_callback))
         .route("/api/accounts/{id}", axum::routing::delete(delete_account))
         .route("/api/emails", get(list_emails).post(compose))
         .route("/api/emails/{id}", get(get_email).patch(patch_email).delete(delete_email))
