@@ -2379,7 +2379,8 @@ async fn main() {
         .layer(cors)
         .with_state(db);
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    println!("mail-backend listening on http://127.0.0.1:{port} (db: {db_path})");
+    let bind = std::env::var("API_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.unwrap();
+    println!("mail-backend listening on http://{bind}:{port} (db: {db_path})");
     axum::serve(listener, app).await.unwrap();
 }
