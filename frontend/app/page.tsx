@@ -56,6 +56,8 @@ export default function MailPage(){
   const [accountId,setAccountId]=useState<string>("");
   const [domains,setDomains]=useState<Domain[]>([]);
   const [settingsOpen,setSettingsOpen]=useState(false);
+  const [settingsTab,setSettingsTab]=useState<"login"|"domains"|"accounts"|"external">("login");
+  const openSettings=(tab:"login"|"domains"|"accounts"|"external"="login")=>{setDrawerOpen(false);setSettingsTab(tab);setSettingsOpen(true);};
   const [newDomain,setNewDomain]=useState("");
   const [newLocal,setNewLocal]=useState("");
   const [newPassword,setNewPassword]=useState("");
@@ -91,7 +93,7 @@ export default function MailPage(){
       setSettingsMsg(message??`OAuth 登录成功，${address} 已接入，同步了 ${inserted??"0"} 封新邮件。`);
       const accountIdParam=params.get("account_id");if(accountIdParam)setAccountId(accountIdParam);
     }else{setSettingsMsg(`OAuth 登录失败：${params.get("message")??"未知错误"}`);}
-    setSettingsOpen(true);
+    setSettingsTab("external");setSettingsOpen(true);
     window.history.replaceState(null,"",window.location.pathname);
     refreshMeta();load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -140,7 +142,7 @@ export default function MailPage(){
         {!isCollapsed&&<span className="font-semibold">冰美式</span>}
         <div className="ml-auto flex">
           <Button variant="ghost" size="icon-sm" aria-label="切换主题" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
-          <Button variant="ghost" size="icon-sm" aria-label="设置" onClick={()=>{setDrawerOpen(false);setSettingsOpen(true);}}><Settings className="size-4"/></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="设置" onClick={()=>openSettings()}><Settings className="size-4"/></Button>
         </div>
       </div>
       {!isCollapsed&&(
@@ -152,7 +154,7 @@ export default function MailPage(){
                 <DropdownMenuItem key={a.id} onClick={()=>{setAccountId(a.id);setSelected(null);setDrawerOpen(false);}}>
                   {a.id===accountId&&<Check className="size-3.5"/>}{a.address}{a.is_demo&&<span className="text-xs text-muted-foreground">演示</span>}{a.kind==="external"&&<span className="text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}{a.auth_type==="oauth"?" OAuth":""}</span>}
                 </DropdownMenuItem>))}
-              <DropdownMenuItem onClick={()=>{setDrawerOpen(false);setSettingsOpen(true);}}><Plus className="size-3.5"/>添加域名 / 接入外部邮箱</DropdownMenuItem>
+              <DropdownMenuItem onClick={()=>openSettings("domains")}><Plus className="size-3.5"/>添加域名 / 接入外部邮箱</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
           <Button variant="outline" size="icon" aria-label="复制邮箱地址" onClick={()=>currentAccount&&copyText(currentAccount.address,"account")}>{copied==="account"?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}</Button>
@@ -219,6 +221,197 @@ export default function MailPage(){
         </div>
       </form>
     </div>);
+  if(settingsOpen){
+    const SETTINGS_TABS=[
+          {key:"login",name:"系统登录",icon:<KeyRound className="size-4"/>},
+          {key:"domains",name:"域名",icon:<Globe className="size-4"/>},
+          {key:"accounts",name:"邮箱账号",icon:<Mail className="size-4"/>},
+          {key:"external",name:"外部邮箱",icon:<MailOpen className="size-4"/>},
+    ] as const;
+    return(
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      <header className="flex items-center gap-2 border-b px-3 py-2 md:px-4">
+        <Button variant="ghost" size="sm" onClick={()=>setSettingsOpen(false)}><ArrowLeft className="size-4"/>返回邮箱</Button>
+        <h1 className="text-base font-semibold">设置</h1>
+        <Button variant="ghost" size="icon-sm" aria-label="切换主题" className="ml-auto" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
+      </header>
+      <nav className="flex gap-1 overflow-x-auto border-b px-3 py-2 md:hidden">
+        {SETTINGS_TABS.map(t=>(
+          <Button key={t.key} size="sm" variant={settingsTab===t.key?"default":"outline"} className="shrink-0" onClick={()=>setSettingsTab(t.key)}>{t.icon}{t.name}</Button>))}
+      </nav>
+      <div className="flex min-h-0 flex-1">
+        <aside className="hidden w-56 shrink-0 flex-col gap-1 border-r p-3 md:flex">
+          {SETTINGS_TABS.map(t=>(
+            <button key={t.key} onClick={()=>setSettingsTab(t.key)}
+              className={cn("flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-muted",settingsTab===t.key&&"bg-muted font-medium")}>
+              {t.icon}{t.name}
+            </button>))}
+        </aside>
+        <main className="min-w-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-5 md:px-6 md:py-6">
+            {settingsMsg&&<p className="rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
+            {settingsTab==="login"&&(<>
+  <section>
+    <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
+    <p className="mb-2 text-xs text-muted-foreground">当前管理员：{authUser}。修改密码后，其他设备的登录会失效。</p>
+    <div className="flex flex-col gap-2 sm:flex-row">
+      <Input type="password" placeholder="旧密码" autoComplete="current-password" value={pwForm.old_password} onChange={e=>setPwForm({...pwForm,old_password:e.target.value})} className="flex-1"/>
+      <Input type="password" placeholder="新密码（至少 6 位）" autoComplete="new-password" value={pwForm.new_password} onChange={e=>setPwForm({...pwForm,new_password:e.target.value})} className="flex-1"/>
+      <Button onClick={changePassword} disabled={pwBusy||!pwForm.old_password||pwForm.new_password.length<6}>{pwBusy?"修改中…":"修改密码"}</Button>
+      <Button variant="outline" onClick={logout}><LogOut className="size-4"/>退出登录</Button>
+    </div>
+  </section>
+            </>)}
+            {settingsTab==="domains"&&(<>
+  <section>
+    <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Globe className="size-4"/>添加域名</h3>
+    <div className="flex gap-2">
+      <Input placeholder="example.com" value={newDomain} onChange={e=>setNewDomain(e.target.value)}/>
+      <Button onClick={addDomain} disabled={!newDomain.trim()}><Plus className="size-4"/>添加</Button>
+    </div>
+    <p className="mt-1 text-xs text-muted-foreground">添加后自动生成 DKIM 密钥，并给出要去 DNS 服务商添加的解析记录。</p>
+  </section>
+  {domains.map(d=>(
+    <section key={d.id} className="rounded-lg border p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">{d.name}</span>
+        <Button size="sm" variant="outline" onClick={()=>verifyDomain(d.id)}>验证解析</Button>
+        <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={async()=>{try{await api.deleteDomain(d.id);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}><Trash2 className="size-4"/>删除域名</Button>
+      </div>
+      <div className="mt-3 space-y-2">
+        {d.records.map((r,i)=>{
+          const v=verifyResults[d.id]?.[i];
+          const key=`${d.id}-${i}`;
+          return (
+          <div key={i} className="rounded-md bg-muted/60 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline">{r.type}</Badge>
+              <span className="font-mono">{r.host}</span>
+              {r.priority!=null&&<span className="text-muted-foreground">优先级 {r.priority}</span>}
+              {v&&<span className={v.ok?"text-green-600":"text-destructive"}>{v.ok?"已生效":v.note}</span>}
+              <Button size="sm" variant="ghost" className="ml-auto h-6 px-2" onClick={()=>copyText(r.value,key)}>
+                {copied===key?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}复制值</Button>
+            </div>
+            <p className="mt-1 font-mono break-all">{r.value}</p>
+            <p className="mt-0.5 text-muted-foreground">{r.purpose}</p>
+            {v&&!v.ok&&v.found.length>0&&<p className="mt-0.5 break-all text-muted-foreground">当前查到：{v.found.join("；")}</p>}
+          </div>);})}
+      </div>
+    </section>))}
+            </>)}
+            {settingsTab==="accounts"&&(<>
+  <section>
+    <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>创建邮箱账号</h3>
+    {domains.length===0?<p className="text-sm text-muted-foreground">先添加域名，才能创建域名邮箱。</p>:(
+    <div className="flex flex-col gap-2 sm:flex-row">
+      <div className="flex flex-1 items-center gap-1">
+        <Input placeholder="前缀，如 parker" value={newLocal} onChange={e=>setNewLocal(e.target.value)}/>
+        <span className="text-sm text-muted-foreground">@</span>
+        <select className={SELECT_CLS} value={newAccountDomain||domains[0].id} onChange={e=>setNewAccountDomain(e.target.value)}>
+          {domains.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </div>
+      <Input type="password" placeholder="密码（至少 6 位）" value={newPassword} onChange={e=>setNewPassword(e.target.value)} className="sm:w-44"/>
+      <Button onClick={addAccount} disabled={!newLocal.trim()||newPassword.length<6}><Plus className="size-4"/>创建</Button>
+    </div>)}
+  </section>
+  <section>
+    <h3 className="mb-2 text-sm font-semibold">已有邮箱账号</h3>
+    <div className="space-y-1">
+      {accounts.filter(a=>a.kind!=="external").length===0&&<p className="text-sm text-muted-foreground">暂无邮箱账号。</p>}
+      {accounts.filter(a=>a.kind!=="external").map(a=>(
+        <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+          <span className="min-w-0 flex-1">
+            <span className="block truncate">{a.address}
+              {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
+              {a.kind==="external"&&<span className="ml-2 text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}邮箱{a.auth_type==="oauth"?"（OAuth 登录）":""}</span>}
+            </span>
+            {a.kind==="external"&&a.last_sync_error&&<span className="block truncate text-xs text-destructive">上次同步失败：{a.last_sync_error}</span>}
+            {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}
+          </span>
+          {a.kind==="external"&&(
+            <Button size="sm" variant="outline" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
+              <RefreshCw className={cn("size-3.5",syncingId===a.id&&"animate-spin")}/>同步</Button>)}
+          <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
+            <X className="size-4"/>删除</Button>
+        </div>))}
+    </div>
+  </section>
+            </>)}
+            {settingsTab==="external"&&(<>
+  <section>
+    <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>接入外部邮箱</h3>
+    <div className="flex flex-col gap-2 sm:flex-row">
+      <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("google")}>
+        {oauthBusy==="google"?"跳转中…":"用 Google 登录（Gmail）"}</Button>
+      <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("microsoft")}>
+        {oauthBusy==="microsoft"?"跳转中…":"用 Microsoft 登录（Outlook）"}</Button>
+    </div>
+    {oauthStatus&&(!oauthStatus.google.configured||!oauthStatus.microsoft.configured)&&(
+      <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+        {!oauthStatus.google.configured&&<p>Google OAuth 未配置：{oauthStatus.google.hint}</p>}
+        {!oauthStatus.microsoft.configured&&<p>Microsoft OAuth 未配置：{oauthStatus.microsoft.hint}</p>}
+      </div>)}
+    {oauthStatus&&oauthStatus.google.configured&&oauthStatus.microsoft.configured&&(
+      <p className="mt-2 text-xs text-muted-foreground">Google / Microsoft OAuth 已配置，点上方按钮跳转授权，回来自动同步。回调地址：{oauthStatus.google.redirect_uri} / {oauthStatus.microsoft.redirect_uri}</p>)}
+    <p className="mt-2 text-xs text-muted-foreground">QQ 邮箱和 163 邮箱没有公开的 OAuth 邮箱接入，请用下方授权码方式接入。</p>
+    <div className="mt-3 flex flex-wrap gap-2">
+      {["outlook","gmail","qq","163","custom"].map(key=>{const p=PROVIDERS[key];return (
+        <Button key={key} size="sm" variant={extProvider===key?"default":"outline"} onClick={()=>pickProvider(key)}>{p.name}</Button>);})}
+    </div>
+    <p className="mt-2 text-xs leading-5 text-muted-foreground">{PROVIDERS[extProvider].hint}</p>
+    <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+      <Input placeholder="邮箱地址" value={extForm.address} onChange={e=>setExtForm({...extForm,address:e.target.value})} className="flex-1"/>
+      <Input type="password" placeholder="授权码 / 应用专用密码" value={extForm.password} onChange={e=>setExtForm({...extForm,password:e.target.value})} className="flex-1"/>
+    </div>
+    <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <label className="block text-xs text-muted-foreground">IMAP 服务器<Input className="mt-1" value={extForm.imap_host} onChange={e=>setExtForm({...extForm,imap_host:e.target.value})}/></label>
+      <label className="block text-xs text-muted-foreground">IMAP 端口<Input className="mt-1" inputMode="numeric" value={extForm.imap_port} onChange={e=>setExtForm({...extForm,imap_port:e.target.value})}/></label>
+      <label className="block text-xs text-muted-foreground">SMTP 服务器<Input className="mt-1" value={extForm.smtp_host} onChange={e=>setExtForm({...extForm,smtp_host:e.target.value})}/></label>
+      <label className="block text-xs text-muted-foreground">SMTP 端口<Input className="mt-1" inputMode="numeric" value={extForm.smtp_port} onChange={e=>setExtForm({...extForm,smtp_port:e.target.value})}/></label>
+      <label className="block text-xs text-muted-foreground">IMAP 加密
+        <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.imap_ssl?"ssl":"none"} onChange={e=>setExtForm({...extForm,imap_ssl:e.target.value==="ssl"})}>
+          <option value="ssl">SSL</option><option value="none">无（明文）</option>
+        </select></label>
+      <label className="block text-xs text-muted-foreground">SMTP 加密
+        <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.smtp_security} onChange={e=>setExtForm({...extForm,smtp_security:e.target.value})}>
+          <option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">无（明文）</option>
+        </select></label>
+      <div className="col-span-2 flex items-end">
+        <Button className="w-full" onClick={addExternal} disabled={extBusy||!extForm.address.trim()||!extForm.password}>
+          <RefreshCw className={cn("size-4",extBusy&&"animate-spin")}/>{extBusy?"接入中…":"接入并同步"}</Button>
+      </div>
+    </div>
+    <p className="mt-2 text-xs text-muted-foreground">接入后自动同步收件箱最近 50 封；授权码加密存储在本机数据库，不会回显。删除外部账号会连同其同步的邮件一起删除。</p>
+  </section>
+  <section>
+    <h3 className="mb-2 text-sm font-semibold">已接入的外部邮箱</h3>
+    <div className="space-y-1">
+      {accounts.filter(a=>a.kind==="external").length===0&&<p className="text-sm text-muted-foreground">暂未接入外部邮箱。</p>}
+      {accounts.filter(a=>a.kind==="external").map(a=>(
+        <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+          <span className="min-w-0 flex-1">
+            <span className="block truncate">{a.address}
+              {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
+              {a.kind==="external"&&<span className="ml-2 text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}邮箱{a.auth_type==="oauth"?"（OAuth 登录）":""}</span>}
+            </span>
+            {a.kind==="external"&&a.last_sync_error&&<span className="block truncate text-xs text-destructive">上次同步失败：{a.last_sync_error}</span>}
+            {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}
+          </span>
+          {a.kind==="external"&&(
+            <Button size="sm" variant="outline" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
+              <RefreshCw className={cn("size-3.5",syncingId===a.id&&"animate-spin")}/>同步</Button>)}
+          <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
+            <X className="size-4"/>删除</Button>
+        </div>))}
+    </div>
+  </section>
+            </>)}
+          </div>
+        </main>
+      </div>
+    </div>);
+  }
   return(
   <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
     <aside className={cn("hidden shrink-0 flex-col border-r transition-all md:flex",collapsed?"w-16":"w-60")}>
@@ -330,140 +523,6 @@ export default function MailPage(){
           <Button variant="outline" onClick={()=>submitCompose(true)}>存草稿</Button>
           <Button onClick={()=>submitCompose(false)}><Send className="size-4"/>发送</Button>
         </DialogFooter>
-      </DialogContent>
-    </Dialog>
-    <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl">
-        <DialogHeader><DialogTitle>域名、邮箱账号与外部邮箱</DialogTitle></DialogHeader>
-        <div className="space-y-6">
-          {settingsMsg&&<p className="rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
-          <section>
-            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
-            <p className="mb-2 text-xs text-muted-foreground">当前管理员：{authUser}。修改密码后，其他设备的登录会失效。</p>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Input type="password" placeholder="旧密码" autoComplete="current-password" value={pwForm.old_password} onChange={e=>setPwForm({...pwForm,old_password:e.target.value})} className="flex-1"/>
-              <Input type="password" placeholder="新密码（至少 6 位）" autoComplete="new-password" value={pwForm.new_password} onChange={e=>setPwForm({...pwForm,new_password:e.target.value})} className="flex-1"/>
-              <Button onClick={changePassword} disabled={pwBusy||!pwForm.old_password||pwForm.new_password.length<6}>{pwBusy?"修改中…":"修改密码"}</Button>
-              <Button variant="outline" onClick={logout}><LogOut className="size-4"/>退出登录</Button>
-            </div>
-          </section>
-          <section>
-            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Globe className="size-4"/>添加域名</h3>
-            <div className="flex gap-2">
-              <Input placeholder="example.com" value={newDomain} onChange={e=>setNewDomain(e.target.value)}/>
-              <Button onClick={addDomain} disabled={!newDomain.trim()}><Plus className="size-4"/>添加</Button>
-            </div>
-            <p className="mt-1 text-xs text-muted-foreground">添加后自动生成 DKIM 密钥，并给出要去 DNS 服务商添加的解析记录。</p>
-          </section>
-          {domains.map(d=>(
-            <section key={d.id} className="rounded-lg border p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">{d.name}</span>
-                <Button size="sm" variant="outline" onClick={()=>verifyDomain(d.id)}>验证解析</Button>
-                <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={async()=>{try{await api.deleteDomain(d.id);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}><Trash2 className="size-4"/>删除域名</Button>
-              </div>
-              <div className="mt-3 space-y-2">
-                {d.records.map((r,i)=>{
-                  const v=verifyResults[d.id]?.[i];
-                  const key=`${d.id}-${i}`;
-                  return (
-                  <div key={i} className="rounded-md bg-muted/60 px-3 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline">{r.type}</Badge>
-                      <span className="font-mono">{r.host}</span>
-                      {r.priority!=null&&<span className="text-muted-foreground">优先级 {r.priority}</span>}
-                      {v&&<span className={v.ok?"text-green-600":"text-destructive"}>{v.ok?"已生效":v.note}</span>}
-                      <Button size="sm" variant="ghost" className="ml-auto h-6 px-2" onClick={()=>copyText(r.value,key)}>
-                        {copied===key?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}复制值</Button>
-                    </div>
-                    <p className="mt-1 font-mono break-all">{r.value}</p>
-                    <p className="mt-0.5 text-muted-foreground">{r.purpose}</p>
-                    {v&&!v.ok&&v.found.length>0&&<p className="mt-0.5 break-all text-muted-foreground">当前查到：{v.found.join("；")}</p>}
-                  </div>);})}
-              </div>
-            </section>))}
-          <section>
-            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>创建邮箱账号</h3>
-            {domains.length===0?<p className="text-sm text-muted-foreground">先添加域名，才能创建域名邮箱。</p>:(
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <div className="flex flex-1 items-center gap-1">
-                <Input placeholder="前缀，如 parker" value={newLocal} onChange={e=>setNewLocal(e.target.value)}/>
-                <span className="text-sm text-muted-foreground">@</span>
-                <select className={SELECT_CLS} value={newAccountDomain||domains[0].id} onChange={e=>setNewAccountDomain(e.target.value)}>
-                  {domains.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
-                </select>
-              </div>
-              <Input type="password" placeholder="密码（至少 6 位）" value={newPassword} onChange={e=>setNewPassword(e.target.value)} className="sm:w-44"/>
-              <Button onClick={addAccount} disabled={!newLocal.trim()||newPassword.length<6}><Plus className="size-4"/>创建</Button>
-            </div>)}
-          </section>
-          <section>
-            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>接入外部邮箱</h3>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("google")}>
-                {oauthBusy==="google"?"跳转中…":"用 Google 登录（Gmail）"}</Button>
-              <Button variant="outline" className="h-9 flex-1" disabled={oauthBusy!==""} onClick={()=>oauthLogin("microsoft")}>
-                {oauthBusy==="microsoft"?"跳转中…":"用 Microsoft 登录（Outlook）"}</Button>
-            </div>
-            {oauthStatus&&(!oauthStatus.google.configured||!oauthStatus.microsoft.configured)&&(
-              <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
-                {!oauthStatus.google.configured&&<p>Google OAuth 未配置：{oauthStatus.google.hint}</p>}
-                {!oauthStatus.microsoft.configured&&<p>Microsoft OAuth 未配置：{oauthStatus.microsoft.hint}</p>}
-              </div>)}
-            {oauthStatus&&oauthStatus.google.configured&&oauthStatus.microsoft.configured&&(
-              <p className="mt-2 text-xs text-muted-foreground">Google / Microsoft OAuth 已配置，点上方按钮跳转授权，回来自动同步。回调地址：{oauthStatus.google.redirect_uri} / {oauthStatus.microsoft.redirect_uri}</p>)}
-            <p className="mt-2 text-xs text-muted-foreground">QQ 邮箱和 163 邮箱没有公开的 OAuth 邮箱接入，请用下方授权码方式接入。</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {["outlook","gmail","qq","163","custom"].map(key=>{const p=PROVIDERS[key];return (
-                <Button key={key} size="sm" variant={extProvider===key?"default":"outline"} onClick={()=>pickProvider(key)}>{p.name}</Button>);})}
-            </div>
-            <p className="mt-2 text-xs leading-5 text-muted-foreground">{PROVIDERS[extProvider].hint}</p>
-            <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-              <Input placeholder="邮箱地址" value={extForm.address} onChange={e=>setExtForm({...extForm,address:e.target.value})} className="flex-1"/>
-              <Input type="password" placeholder="授权码 / 应用专用密码" value={extForm.password} onChange={e=>setExtForm({...extForm,password:e.target.value})} className="flex-1"/>
-            </div>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <label className="block text-xs text-muted-foreground">IMAP 服务器<Input className="mt-1" value={extForm.imap_host} onChange={e=>setExtForm({...extForm,imap_host:e.target.value})}/></label>
-              <label className="block text-xs text-muted-foreground">IMAP 端口<Input className="mt-1" inputMode="numeric" value={extForm.imap_port} onChange={e=>setExtForm({...extForm,imap_port:e.target.value})}/></label>
-              <label className="block text-xs text-muted-foreground">SMTP 服务器<Input className="mt-1" value={extForm.smtp_host} onChange={e=>setExtForm({...extForm,smtp_host:e.target.value})}/></label>
-              <label className="block text-xs text-muted-foreground">SMTP 端口<Input className="mt-1" inputMode="numeric" value={extForm.smtp_port} onChange={e=>setExtForm({...extForm,smtp_port:e.target.value})}/></label>
-              <label className="block text-xs text-muted-foreground">IMAP 加密
-                <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.imap_ssl?"ssl":"none"} onChange={e=>setExtForm({...extForm,imap_ssl:e.target.value==="ssl"})}>
-                  <option value="ssl">SSL</option><option value="none">无（明文）</option>
-                </select></label>
-              <label className="block text-xs text-muted-foreground">SMTP 加密
-                <select className={`${SELECT_CLS} mt-1 w-full`} value={extForm.smtp_security} onChange={e=>setExtForm({...extForm,smtp_security:e.target.value})}>
-                  <option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">无（明文）</option>
-                </select></label>
-              <div className="col-span-2 flex items-end">
-                <Button className="w-full" onClick={addExternal} disabled={extBusy||!extForm.address.trim()||!extForm.password}>
-                  <RefreshCw className={cn("size-4",extBusy&&"animate-spin")}/>{extBusy?"接入中…":"接入并同步"}</Button>
-              </div>
-            </div>
-            <p className="mt-2 text-xs text-muted-foreground">接入后自动同步收件箱最近 50 封；授权码加密存储在本机数据库，不会回显。删除外部账号会连同其同步的邮件一起删除。</p>
-          </section>
-          <section>
-            <h3 className="mb-2 text-sm font-semibold">已有账号</h3>
-            <div className="space-y-1">
-              {accounts.map(a=>(
-                <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{a.address}
-                      {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
-                      {a.kind==="external"&&<span className="ml-2 text-xs text-muted-foreground">{PROVIDER_NAME[a.provider]??"外部"}邮箱{a.auth_type==="oauth"?"（OAuth 登录）":""}</span>}
-                    </span>
-                    {a.kind==="external"&&a.last_sync_error&&<span className="block truncate text-xs text-destructive">上次同步失败：{a.last_sync_error}</span>}
-                    {a.kind==="external"&&!a.last_sync_error&&a.last_sync_at&&<span className="block text-xs text-muted-foreground">上次同步：{new Date(a.last_sync_at).toLocaleString("zh-CN")}</span>}
-                  </span>
-                  {a.kind==="external"&&(
-                    <Button size="sm" variant="outline" disabled={syncingId===a.id} onClick={()=>syncExternal(a.id)}>
-                      <RefreshCw className={cn("size-3.5",syncingId===a.id&&"animate-spin")}/>同步</Button>)}
-                  <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
-                    <X className="size-4"/>删除</Button>
-                </div>))}
-            </div>
-          </section>
-        </div>
       </DialogContent>
     </Dialog>
   </div>);
