@@ -137,10 +137,10 @@ export default function MailPage(){
     const navigate=(v:{type:"folder"|"label";key:string;name:string})=>{setView(v);setSelected(null);setDrawerOpen(false);};
     return (<>
 
-      <div className="flex items-center gap-2 px-3 pt-3">
+      <div className={cn("flex items-center gap-2 px-3 pt-3",isCollapsed&&"flex-col px-1")}>
         <div className="flex size-7 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-4"/></div>
         {!isCollapsed&&<span className="font-semibold">冰美式</span>}
-        <div className="ml-auto flex">
+        <div className={cn("flex",isCollapsed?"flex-col":"ml-auto")}>
           <Button variant="ghost" size="icon-sm" aria-label="切换主题" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
           <Button variant="ghost" size="icon-sm" aria-label="设置" onClick={()=>openSettings()}><Settings className="size-4"/></Button>
         </div>
@@ -160,7 +160,7 @@ export default function MailPage(){
           <Button variant="outline" size="icon" aria-label="复制邮箱地址" onClick={()=>currentAccount&&copyText(currentAccount.address,"account")}>{copied==="account"?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}</Button>
         </div>)}
       <div className="px-3 pt-3"><Button className="w-full" onClick={()=>{setDrawerOpen(false);setComposeOpen(true);}}><PenLine className="size-4"/>{!isCollapsed&&"写邮件"}</Button></div>
-      <ScrollArea className="flex-1 px-2 py-3">
+      <ScrollArea className="min-h-0 flex-1 px-2 py-3">
         {!isCollapsed&&<p className="px-2 pb-1 text-xs text-muted-foreground">邮件</p>}
         {folders.map(f=>(
           <button key={f.key} onClick={()=>navigate({type:"folder",key:f.key,name:f.name})}
@@ -183,7 +183,7 @@ export default function MailPage(){
             </button>))}
         </>)}
       </ScrollArea>
-      <div className="flex items-center gap-2 border-t px-3 py-2.5">
+      <div className="flex shrink-0 items-center gap-2 border-t px-3 py-2.5">
         {!isCollapsed&&<span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{authUser}</span>}
         <Button variant="ghost" size={isCollapsed?"icon-sm":"sm"} aria-label="退出登录" onClick={logout}>
           <LogOut className="size-4"/>{!isCollapsed&&"退出登录"}</Button>
@@ -237,7 +237,7 @@ export default function MailPage(){
       </header>
       <nav className="flex max-w-full gap-1 overflow-x-auto border-b px-3 py-2 [-webkit-overflow-scrolling:touch] md:hidden">
         {SETTINGS_TABS.map(t=>(
-          <Button key={t.key} size="sm" variant={settingsTab===t.key?"default":"outline"} className="min-w-0 flex-1 px-1" onClick={()=>setSettingsTab(t.key)}>{t.icon}<span className="truncate">{t.name}</span></Button>))}
+          <Button key={t.key} size="sm" variant={settingsTab===t.key?"default":"outline"} className="min-w-0 flex-1 px-0.5 text-[13px] min-[420px]:px-1 min-[420px]:text-sm" onClick={()=>setSettingsTab(t.key)}><span className="hidden min-[420px]:inline-flex">{t.icon}</span><span className="whitespace-nowrap">{t.name}</span></Button>))}
       </nav>
       <div className="flex min-h-0 flex-1">
         <aside className="hidden w-56 shrink-0 flex-col gap-1 border-r p-3 md:flex">
@@ -320,7 +320,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind!=="external").length===0&&<p className="text-sm text-muted-foreground">暂无邮箱账号。</p>}
       {accounts.filter(a=>a.kind!=="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted">
+        <div key={a.id} className="flex min-h-10 items-center gap-2 rounded-lg px-2 py-1 text-sm transition-colors hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
@@ -389,7 +389,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind==="external").length===0&&<p className="text-sm text-muted-foreground">暂未接入外部邮箱。</p>}
       {accounts.filter(a=>a.kind==="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted">
+        <div key={a.id} className="flex min-h-10 items-center gap-2 rounded-lg px-2 py-1 text-sm transition-colors hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
@@ -454,7 +454,7 @@ export default function MailPage(){
         </Tabs>
       </div>
       {error&&<p key={error} className="anim-toast border-b bg-destructive/10 px-3 py-2 text-sm break-words text-destructive">{error}</p>}
-      <ScrollArea className="flex-1"><div key={`${view.type}-${view.key}-${tab}-${accountId}`}>
+      <ScrollArea className="min-h-0 flex-1"><div key={`${view.type}-${view.key}-${tab}-${accountId}`}>
         {emails.length===0?<p className="anim-fade py-16 text-center text-sm text-muted-foreground">这里暂时空着</p>
         :emails.map((e,i)=>(
           <button key={e.id} style={{"--i":i} as React.CSSProperties} onClick={()=>openEmail(e)} className={cn("anim-item block w-full border-b px-4 py-3 text-left transition-colors hover:bg-muted/60",selected?.id===e.id&&"bg-muted")}>
@@ -477,7 +477,7 @@ export default function MailPage(){
         <div className="anim-fade flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground">
           <Mail className="size-12 stroke-1"/><p className="text-sm">选择一封邮件以查看详情</p>
         </div>):(<>
-        <div className="flex flex-wrap items-center gap-1 border-b px-2 py-2 md:px-4">
+        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2 py-2 [&>button]:shrink-0 md:px-4">
           <Button variant="ghost" size="sm" className="md:hidden" onClick={()=>setSelected(null)}><ArrowLeft className="size-4"/>返回</Button>
           <Button variant="ghost" size="sm" onClick={()=>act(async()=>{setSelected(await api.patch(selected.id,{is_starred:!selected.is_starred}));})}>
             <Star className={cn("size-4",selected.is_starred&&"fill-amber-400 text-amber-400")}/>{selected.is_starred?"取消星标":"星标"}</Button>
@@ -489,7 +489,7 @@ export default function MailPage(){
           <Button variant="ghost" size="sm" className="text-destructive" onClick={()=>act(async()=>{await api.remove(selected.id);setSelected(null);})}>
             <Trash2 className="size-4"/>{selected.folder==="trash"?"彻底删除":"删除"}</Button>
         </div>
-        <ScrollArea className="flex-1"><div key={selected.id} className="anim-detail mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
+        <ScrollArea className="min-h-0 flex-1"><div key={selected.id} className="anim-detail mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
           <h2 className="text-xl font-semibold break-words">{selected.subject||"（无主题）"}</h2>
           <div className="mt-4 flex items-center gap-3">
             <Avatar><AvatarFallback>{selected.from_name.slice(0,1)}</AvatarFallback></Avatar>
@@ -520,8 +520,8 @@ export default function MailPage(){
           <Textarea placeholder="正文…" rows={10} value={form.body} onChange={e=>setForm({...form,body:e.target.value})}/>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={()=>submitCompose(true)}>存草稿</Button>
-          <Button onClick={()=>submitCompose(false)}><Send className="size-4"/>发送</Button>
+          <Button variant="outline" disabled={!form.to_addr.trim()&&!form.subject.trim()&&!form.body.trim()} onClick={()=>submitCompose(true)}>存草稿</Button>
+          <Button disabled={!form.to_addr.trim()} onClick={()=>submitCompose(false)}><Send className="size-4"/>发送</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
