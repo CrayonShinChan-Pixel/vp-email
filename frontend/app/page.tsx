@@ -26,7 +26,7 @@ const FALLBACK_LABELS: LabelInfo[] = [
   {key:"personal",name:"个人",color:"#22c55e",count:0},{key:"spam",name:"垃圾邮件",color:"#ef4444",count:0},
   {key:"work",name:"工作",color:"#3b82f6",count:0},{key:"archived",name:"已存档",color:"#6b7280",count:0},
   {key:"important",name:"重要",color:"#f97316",count:0}];
-const SELECT_CLS="h-10 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
+const SELECT_CLS="h-10 transition-colors rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
 const PROVIDERS:Record<string,{name:string;imap_host:string;imap_port:number;imap_ssl:boolean;smtp_host:string;smtp_port:number;smtp_security:string;hint:string}>={
   outlook:{name:"Outlook",imap_host:"outlook.office365.com",imap_port:993,imap_ssl:true,smtp_host:"smtp.office365.com",smtp_port:587,smtp_security:"starttls",hint:"用应用密码（不是登录密码）：Microsoft 账户 → 安全 → 高级安全选项 → 应用密码；并在 Outlook 网页版 设置 → 邮件 → 同步电子邮件 中开启 IMAP。"},
   gmail:{name:"Gmail",imap_host:"imap.gmail.com",imap_port:993,imap_ssl:true,smtp_host:"smtp.gmail.com",smtp_port:465,smtp_security:"ssl",hint:"用应用专用密码（不是登录密码）：Google 账户需先开启两步验证，再到 应用专用密码 页面生成；在 Gmail 设置 → 查看所有设置 → 转发和 POP/IMAP 中启用 IMAP。"},
@@ -164,7 +164,7 @@ export default function MailPage(){
         {!isCollapsed&&<p className="px-2 pb-1 text-xs text-muted-foreground">邮件</p>}
         {folders.map(f=>(
           <button key={f.key} onClick={()=>navigate({type:"folder",key:f.key,name:f.name})}
-            className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted",view.type==="folder"&&view.key===f.key&&"bg-muted font-medium")}>
+            className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted",view.type==="folder"&&view.key===f.key&&"bg-muted font-medium")}>
             {ICONS[f.key]}{!isCollapsed&&<span className="flex-1 text-left">{f.name}</span>}
             {!isCollapsed&&f.unread>0&&<Badge variant="secondary">{f.unread}</Badge>}
             {!isCollapsed&&f.unread===0&&f.count>0&&<span className="text-xs text-muted-foreground">{f.count}</span>}
@@ -172,12 +172,12 @@ export default function MailPage(){
         {!isCollapsed&&(<>
           <button className="mt-4 flex h-10 w-full items-center px-2 text-xs text-muted-foreground" onClick={()=>setFoldersOpen(!foldersOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!foldersOpen&&"-rotate-90")}/>文件夹<span className="ml-auto text-sm">+</span></button>
-          {foldersOpen&&<p className="px-2 py-1 text-sm text-muted-foreground">暂无自定义文件夹</p>}
+          {foldersOpen&&<p className="anim-fade px-2 py-1 text-sm text-muted-foreground">暂无自定义文件夹</p>}
           <button className="mt-4 flex h-10 w-full items-center px-2 text-xs text-muted-foreground" onClick={()=>setLabelsOpen(!labelsOpen)}>
             <ChevronDown className={cn("size-3 transition-transform",!labelsOpen&&"-rotate-90")}/>标签<span className="ml-auto text-sm">+</span></button>
           {labelsOpen&&labels.map(l=>(
             <button key={l.key} onClick={()=>navigate({type:"label",key:l.key,name:l.name})}
-              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted",view.type==="label"&&view.key===l.key&&"bg-muted font-medium")}>
+              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted",view.type==="label"&&view.key===l.key&&"bg-muted font-medium")}>
               <span className="size-2 rounded-full" style={{background:l.color}}/><span className="flex-1 text-left">{l.name}</span>
               {l.count>0&&<span className="text-xs text-muted-foreground">{l.count}</span>}
             </button>))}
@@ -194,7 +194,7 @@ export default function MailPage(){
     </>);};
 
   if(authUser===undefined)return(
-    <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-background text-foreground">
+    <div className="anim-fade flex h-dvh w-full flex-col items-center justify-center gap-3 bg-background text-foreground">
       <div className="flex size-12 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-6"/></div>
       <p className="text-sm text-muted-foreground">正在确认登录状态…</p>
     </div>);
@@ -202,7 +202,7 @@ export default function MailPage(){
     <div className="relative flex h-dvh w-full items-center justify-center bg-background px-4 text-foreground">
       <Button variant="ghost" size="icon-sm" aria-label="切换主题" className="absolute top-3 right-3"
         onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
-      <form onSubmit={submitLogin} className="w-full max-w-sm">
+      <form onSubmit={submitLogin} className="anim-view w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center gap-2 text-center">
           <div className="flex size-12 items-center justify-center rounded-full bg-foreground text-background"><Mail className="size-6"/></div>
           <h1 className="text-xl font-semibold">冰美式</h1>
@@ -215,7 +215,7 @@ export default function MailPage(){
           <label className="block text-xs text-muted-foreground">密码
             <Input className="mt-1" type="password" placeholder="密码" autoComplete="current-password"
               value={loginForm.password} onChange={e=>setLoginForm({...loginForm,password:e.target.value})}/></label>
-          {loginError&&<p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{loginError}</p>}
+          {loginError&&<p className="anim-toast rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{loginError}</p>}
           <Button type="submit" className="w-full" disabled={loginBusy||!loginForm.username.trim()||!loginForm.password}>
             {loginBusy?"登录中…":"登录"}</Button>
         </div>
@@ -229,7 +229,7 @@ export default function MailPage(){
           {key:"external",name:"外部邮箱",icon:<MailOpen className="size-4"/>},
     ] as const;
     return(
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+    <div className="anim-view flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
       <header className="flex items-center gap-2 border-b px-3 py-2 md:px-4">
         <Button variant="ghost" size="sm" onClick={()=>setSettingsOpen(false)}><ArrowLeft className="size-4"/>返回邮箱</Button>
         <h1 className="text-base font-semibold">设置</h1>
@@ -243,13 +243,13 @@ export default function MailPage(){
         <aside className="hidden w-56 shrink-0 flex-col gap-1 border-r p-3 md:flex">
           {SETTINGS_TABS.map(t=>(
             <button key={t.key} onClick={()=>setSettingsTab(t.key)}
-              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-3 text-left text-sm hover:bg-muted",settingsTab===t.key&&"bg-muted font-medium")}>
+              className={cn("flex w-full items-center gap-2 h-10 rounded-lg px-3 text-left text-sm transition-colors hover:bg-muted",settingsTab===t.key&&"bg-muted font-medium")}>
               {t.icon}{t.name}
             </button>))}
         </aside>
         <main className="min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-5 md:px-6 md:py-6">
-            {settingsMsg&&<p className="rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
+          <div key={settingsTab} className="anim-view mx-auto w-full max-w-3xl space-y-6 px-4 py-5 md:px-6 md:py-6">
+            {settingsMsg&&<p key={settingsMsg} className="anim-toast rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
             {settingsTab==="login"&&(<>
   <section>
     <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><KeyRound className="size-4"/>系统登录</h3>
@@ -272,7 +272,7 @@ export default function MailPage(){
     <p className="mt-1 text-xs text-muted-foreground">添加后自动生成 DKIM 密钥，并给出要去 DNS 服务商添加的解析记录。</p>
   </section>
   {domains.map(d=>(
-    <section key={d.id} className="rounded-lg border p-3">
+    <section key={d.id} className="anim-fade rounded-lg border p-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{d.name}</span>
         <Button size="sm" variant="outline" onClick={()=>verifyDomain(d.id)}>验证解析</Button>
@@ -320,7 +320,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind!=="external").length===0&&<p className="text-sm text-muted-foreground">暂无邮箱账号。</p>}
       {accounts.filter(a=>a.kind!=="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted">
+        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
@@ -389,7 +389,7 @@ export default function MailPage(){
     <div className="space-y-1">
       {accounts.filter(a=>a.kind==="external").length===0&&<p className="text-sm text-muted-foreground">暂未接入外部邮箱。</p>}
       {accounts.filter(a=>a.kind==="external").map(a=>(
-        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm hover:bg-muted">
+        <div key={a.id} className="flex items-center gap-2 h-10 rounded-lg px-2 text-sm transition-colors hover:bg-muted">
           <span className="min-w-0 flex-1">
             <span className="block truncate">{a.address}
               {a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}
@@ -413,14 +413,14 @@ export default function MailPage(){
     </div>);
   }
   return(
-  <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+  <div className="anim-fade flex h-dvh w-full overflow-hidden bg-background text-foreground">
     <aside className={cn("hidden shrink-0 flex-col border-r transition-all md:flex",collapsed?"w-16":"w-60")}>
       {navContent(false)}
     </aside>
     {drawerOpen&&(
       <div className="fixed inset-0 z-50 md:hidden">
-        <div className="absolute inset-0 bg-black/40" onClick={()=>setDrawerOpen(false)}/>
-        <aside className="absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-background shadow-xl">
+        <div className="anim-overlay absolute inset-0 bg-black/40" onClick={()=>setDrawerOpen(false)}/>
+        <aside className="anim-drawer absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-background shadow-xl">
           {navContent(true)}
         </aside>
       </div>)}
@@ -453,11 +453,11 @@ export default function MailPage(){
           <TabsList><TabsTrigger value="all">全部</TabsTrigger><TabsTrigger value="unread">未读</TabsTrigger></TabsList>
         </Tabs>
       </div>
-      {error&&<p className="border-b bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
-      <ScrollArea className="flex-1">
-        {emails.length===0?<p className="py-16 text-center text-sm text-muted-foreground">这里暂时空着</p>
-        :emails.map(e=>(
-          <button key={e.id} onClick={()=>openEmail(e)} className={cn("block w-full border-b px-4 py-3 text-left hover:bg-muted/60",selected?.id===e.id&&"bg-muted")}>
+      {error&&<p key={error} className="anim-toast border-b bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+      <ScrollArea className="flex-1"><div key={`${view.type}-${view.key}-${tab}-${accountId}`}>
+        {emails.length===0?<p className="anim-fade py-16 text-center text-sm text-muted-foreground">这里暂时空着</p>
+        :emails.map((e,i)=>(
+          <button key={e.id} style={{"--i":i} as React.CSSProperties} onClick={()=>openEmail(e)} className={cn("anim-item block w-full border-b px-4 py-3 text-left transition-colors hover:bg-muted/60",selected?.id===e.id&&"bg-muted")}>
             <div className="flex items-baseline gap-2">
               {!e.is_read&&<span className="size-2 shrink-0 rounded-full bg-blue-500"/>}
               <span className={cn("flex-1 truncate text-sm",!e.is_read&&"font-semibold")}>{e.folder==="sent"||e.folder==="drafts"?e.to_addr:e.from_name}</span>
@@ -468,13 +468,13 @@ export default function MailPage(){
             <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{e.snippet}</p>
             {e.labels.length>0&&<div className="mt-1.5 flex gap-1">{e.labels.map(k=>labelMap[k]&&(
               <Badge key={k} variant="outline" className="gap-1"><span className="size-1.5 rounded-full" style={{background:labelMap[k].color}}/>{labelMap[k].name}</Badge>))}</div>}
-          </button>))}
+          </button>))}</div>
       </ScrollArea>
     </section>
 
     <main className={cn("min-w-0 flex-1 flex-col bg-background",selected?"fixed inset-0 z-40 flex md:static md:z-auto":"hidden md:flex")}>
       {!selected?(
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground">
+        <div className="anim-fade flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground">
           <Mail className="size-12 stroke-1"/><p className="text-sm">选择一封邮件以查看详情</p>
         </div>):(<>
         <div className="flex flex-wrap items-center gap-1 border-b px-2 py-2 md:px-4">
@@ -489,7 +489,7 @@ export default function MailPage(){
           <Button variant="ghost" size="sm" className="text-destructive" onClick={()=>act(async()=>{await api.remove(selected.id);setSelected(null);})}>
             <Trash2 className="size-4"/>{selected.folder==="trash"?"彻底删除":"删除"}</Button>
         </div>
-        <ScrollArea className="flex-1"><div className="mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
+        <ScrollArea className="flex-1"><div key={selected.id} className="anim-detail mx-auto max-w-3xl px-4 py-5 md:px-6 md:py-6">
           <h2 className="text-xl font-semibold">{selected.subject||"（无主题）"}</h2>
           <div className="mt-4 flex items-center gap-3">
             <Avatar><AvatarFallback>{selected.from_name.slice(0,1)}</AvatarFallback></Avatar>
@@ -500,7 +500,7 @@ export default function MailPage(){
             <span className="text-xs text-muted-foreground">{new Date(selected.created_at).toLocaleString("zh-CN")}</span>
           </div>
           <Separator className="my-5"/>
-          {selected.delivery_status==="failed"&&<p className="mb-4 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">发送失败：{selected.delivery_error}</p>}
+          {selected.delivery_status==="failed"&&<p className="anim-toast mb-4 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">发送失败：{selected.delivery_error}</p>}
           <div className="text-sm leading-7 whitespace-pre-wrap">{selected.body}</div>
           {selected.attachments.length>0&&<div className="mt-5 space-y-1">{selected.attachments.map((a,i)=>(
             <p key={i} className="flex items-center gap-2 text-sm text-muted-foreground"><Paperclip className="size-4"/>{a.filename}<span className="text-xs">({Math.max(1,Math.round(a.size/1024))} KB)</span></p>))}</div>}

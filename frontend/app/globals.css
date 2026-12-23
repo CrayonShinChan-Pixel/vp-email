@@ -127,3 +127,48 @@
     @apply font-sans;
     }
 }
+/* ---- 全局优雅过渡动画 ---- */
+:root{
+  --ease-elegant:cubic-bezier(0.22,1,0.36,1);
+  --dur-fast:150ms;
+  --dur:220ms;
+  --dur-slow:300ms;
+}
+@keyframes anim-fade-up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+@keyframes anim-fade-in{from{opacity:0}to{opacity:1}}
+@keyframes anim-slide-left{from{opacity:0;transform:translateX(-16px)}to{opacity:1;transform:translateX(0)}}
+@keyframes anim-slide-right{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
+@keyframes anim-pop{from{opacity:0;transform:scale(.97) translateY(4px)}to{opacity:1;transform:scale(1) translateY(0)}}
+@keyframes anim-item{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes anim-toast{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+.anim-view{animation:anim-fade-up var(--dur-slow) var(--ease-elegant) both}
+.anim-fade{animation:anim-fade-in var(--dur) var(--ease-elegant) both}
+.anim-detail{animation:anim-slide-right var(--dur) var(--ease-elegant) both}
+.anim-drawer{animation:anim-slide-left var(--dur-slow) var(--ease-elegant) both}
+.anim-overlay{animation:anim-fade-in var(--dur) var(--ease-elegant) both}
+.anim-pop{animation:anim-pop var(--dur) var(--ease-elegant) both}
+.anim-toast{animation:anim-toast var(--dur) var(--ease-elegant) both}
+.anim-item{animation:anim-item var(--dur) var(--ease-elegant) both;animation-delay:calc(min(var(--i,0),12)*28ms)}
+/* 主题切换颜色过渡（只过渡颜色类属性，不碰布局） */
+body,aside,section,main,header,nav,div,p,span,h1,h2,h3,label,li{
+  transition-property:background-color,border-color,color,fill,stroke;
+  transition-duration:var(--dur-slow);
+  transition-timing-function:var(--ease-elegant);
+}
+/* 交互控件：hover/active/focus/选中态 */
+button,a,input,select,textarea,[role="button"],[role="tab"],[role="menuitem"]{
+  transition-property:background-color,border-color,color,box-shadow,opacity,transform;
+  transition-duration:var(--dur-fast);
+  transition-timing-function:var(--ease-elegant);
+}
+button:active:not(:disabled),[role="button"]:active{transform:scale(.985)}
+input:focus-visible,select:focus-visible,textarea:focus-visible{box-shadow:0 0 0 3px color-mix(in oklch,var(--ring) 35%,transparent)}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{
+    animation-duration:.01ms!important;
+    animation-delay:0ms!important;
+    animation-iteration-count:1!important;
+    transition-duration:.01ms!important;
+    scroll-behavior:auto!important;
+  }
+}
