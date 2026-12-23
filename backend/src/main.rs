@@ -1,89 +1,179 @@
+//! 冰美式邮箱系统后端：REST API + SMTP 入站收信 + 直连 MX 发信（DKIM 签名）。
+//! 域名/账号自助管理，SQLite 存储。IMAP 未实现（见 README）。
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use argon2::PasswordHasher;
 use chrono::Utc;
+use pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower_http::cors::{Any, CorsLayer};
 
 type Db = Arc<Mutex<Connection>>;
+type ApiErr = (StatusCode, Json<serde_json::Value>);
+fn err(code: StatusCode, msg: &str) -> ApiErr {
+    (code, Json(serde_json::json!({"error": msg})))
+}
+fn mail_hostname() -> String {
+    std::env::var("MAIL_HOSTNAME").unwrap_or_else(|_| "mail.localhost".into())
+}
 
+// ---------- 数据模型 ----------
 #[derive(Serialize, Deserialize, Clone)]
 struct Email {
     id: String,
-    folder: String, // inbox|sent|drafts|archive|trash|spam|snoozed
+    account_id: String,
+    folder: String,
     from_name: String,
     from_addr: String,
     to_addr: String,
     subject: String,
     body: String,
+    html_body: String,
+    attachments: serde_json::Value,
     snippet: String,
     is_read: bool,
     is_starred: bool,
     labels: Vec<String>,
+    delivery_status: String, // received|sent|draft|failed
+    delivery_error: String,
     created_at: String,
 }
-
 #[derive(Serialize)]
 struct FolderInfo { key: String, name: String, count: i64, unread: i64 }
 #[derive(Serialize)]
 struct LabelInfo { key: String, name: String, color: String, count: i64 }
+#[derive(Serialize, Clone)]
+struct Domain {
+    id: String,
+    name: String,
+    dkim_selector: String,
+    dkim_public_key: String, // base64 DER, 放进 TXT 记录 p=
+    created_at: String,
+    records: Vec<DnsRecord>,
+}
+#[derive(Serialize, Clone)]
+struct DnsRecord {
+    #[serde(rename = "type")]
+    rtype: String,
+    host: String,
+    value: String,
+    priority: Option<u16>,
+    purpose: String,
+}
+#[derive(Serialize, Clone)]
+struct Account {
+    id: String,
+    domain_id: Option<String>,
+    address: String,
+    is_demo: bool,
+    created_at: String,
+}
 
 #[derive(Deserialize, Default)]
 struct ListQuery {
+    account_id: Option<String>,
     folder: Option<String>,
     label: Option<String>,
     starred: Option<bool>,
     unread: Option<bool>,
     q: Option<String>,
 }
-
+#[derive(Deserialize, Default)]
+struct AccountQuery { account_id: Option<String> }
 #[derive(Deserialize)]
 struct ComposeReq {
+    from_account_id: Option<String>,
     to_addr: String,
     subject: String,
     body: String,
     #[serde(default)]
     draft: bool,
 }
-
 #[derive(Deserialize, Default)]
-struct PatchReq {
-    is_read: Option<bool>,
-    is_starred: Option<bool>,
-    folder: Option<String>,
-}
+struct PatchReq { is_read: Option<bool>, is_starred: Option<bool>, folder: Option<String> }
+#[derive(Deserialize)]
+struct CreateDomainReq { name: String }
+#[derive(Deserialize)]
+struct CreateAccountReq { domain_id: String, local_part: String, password: String }
 
+const COLS: &str = "id,account_id,folder,from_name,from_addr,to_addr,subject,body,html_body,attachments,snippet,is_read,is_starred,labels,delivery_status,delivery_error,created_at";
 fn row_to_email(r: &rusqlite::Row) -> rusqlite::Result<Email> {
-    let labels: String = r.get(10)?;
+    let labels: String = r.get(13)?;
+    let att: String = r.get(9)?;
     Ok(Email {
-        id: r.get(0)?, folder: r.get(1)?, from_name: r.get(2)?, from_addr: r.get(3)?,
-        to_addr: r.get(4)?, subject: r.get(5)?, body: r.get(6)?, snippet: r.get(7)?,
-        is_read: r.get::<_, i64>(8)? != 0, is_starred: r.get::<_, i64>(9)? != 0,
-        labels: serde_json::from_str(&labels).unwrap_or_default(), created_at: r.get(11)?,
+        id: r.get(0)?, account_id: r.get(1)?, folder: r.get(2)?, from_name: r.get(3)?,
+        from_addr: r.get(4)?, to_addr: r.get(5)?, subject: r.get(6)?, body: r.get(7)?,
+        html_body: r.get(8)?, attachments: serde_json::from_str(&att).unwrap_or(serde_json::json!([])),
+        snippet: r.get(10)?, is_read: r.get::<_, i64>(11)? != 0, is_starred: r.get::<_, i64>(12)? != 0,
+        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        delivery_status: r.get(14)?, delivery_error: r.get(15)?, created_at: r.get(16)?,
     })
 }
-const COLS: &str = "id,folder,from_name,from_addr,to_addr,subject,body,snippet,is_read,is_starred,labels,created_at";
+fn insert_email(conn: &Connection, e: &Email) {
+    conn.execute(
+        &format!("INSERT INTO emails({COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
+        params![e.id, e.account_id, e.folder, e.from_name, e.from_addr, e.to_addr, e.subject, e.body,
+                e.html_body, e.attachments.to_string(), e.snippet, e.is_read as i64, e.is_starred as i64,
+                serde_json::to_string(&e.labels).unwrap(), e.delivery_status, e.delivery_error, e.created_at],
+    ).unwrap();
+}
 
+// ---------- DB 初始化 / 迁移 ----------
+fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+    let found = rows.filter_map(|r| r.ok()).any(|c| c == col);
+    found
+}
 fn init_db(conn: &Connection) {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS emails(
-            id TEXT PRIMARY KEY, folder TEXT NOT NULL, from_name TEXT, from_addr TEXT,
-            to_addr TEXT, subject TEXT, body TEXT, snippet TEXT,
+        "CREATE TABLE IF NOT EXISTS domains(
+            id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, dkim_selector TEXT NOT NULL,
+            dkim_private_key TEXT NOT NULL, dkim_public_key TEXT NOT NULL, created_at TEXT);
+         CREATE TABLE IF NOT EXISTS accounts(
+            id TEXT PRIMARY KEY, domain_id TEXT, address TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL DEFAULT '', is_demo INTEGER DEFAULT 0, created_at TEXT);
+         CREATE TABLE IF NOT EXISTS emails(
+            id TEXT PRIMARY KEY, account_id TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL,
+            from_name TEXT, from_addr TEXT, to_addr TEXT, subject TEXT, body TEXT,
+            html_body TEXT DEFAULT '', attachments TEXT DEFAULT '[]', snippet TEXT,
             is_read INTEGER DEFAULT 0, is_starred INTEGER DEFAULT 0,
-            labels TEXT DEFAULT '[]', created_at TEXT);
+            labels TEXT DEFAULT '[]', delivery_status TEXT DEFAULT 'received',
+            delivery_error TEXT DEFAULT '', created_at TEXT);
          CREATE TABLE IF NOT EXISTS labels(key TEXT PRIMARY KEY, name TEXT, color TEXT);",
     ).unwrap();
+    // 旧库迁移：补新列
+    for (col, def) in [
+        ("account_id", "TEXT NOT NULL DEFAULT ''"), ("html_body", "TEXT DEFAULT ''"),
+        ("attachments", "TEXT DEFAULT '[]'"), ("delivery_status", "TEXT DEFAULT 'received'"),
+        ("delivery_error", "TEXT DEFAULT ''"),
+    ] {
+        if !column_exists(conn, "emails", col) {
+            conn.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {col} {def}")).unwrap();
+        }
+    }
     for (k, n, c) in [("personal","个人","#22c55e"),("spam","垃圾邮件","#ef4444"),("work","工作","#3b82f6"),("archived","已存档","#6b7280"),("important","重要","#f97316")] {
         conn.execute("INSERT OR IGNORE INTO labels VALUES(?1,?2,?3)", params![k, n, c]).unwrap();
     }
+    // 演示账号：旧种子数据归到它名下，可在界面删除账号连同其邮件
+    let demo_id = "demo-account";
+    conn.execute(
+        "INSERT OR IGNORE INTO accounts(id,domain_id,address,password_hash,is_demo,created_at) VALUES(?1,NULL,'vip18@seemail.example','',1,?2)",
+        params![demo_id, Utc::now().to_rfc3339()],
+    ).unwrap();
+    conn.execute("UPDATE emails SET account_id=?1 WHERE account_id=''", params![demo_id]).unwrap();
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)).unwrap();
     if count > 0 { return; }
-    // 种子数据：不同文件夹 / 标签 / 星标 / 未读；snoozed、spam 保持为空以展示空状态
     let seeds: Vec<(&str,&str,&str,&str,&str,&str,bool,bool,&str,&str)> = vec![
         ("inbox","GitHub","notifications@github.com","vip18@seemail.example","[parker/mail-system] CI 构建通过","你推送的提交已通过全部检查。\n\n- frontend build: success\n- backend cargo check: success\n\n查看详情请打开仓库的 Actions 页面。",false,true,"[\"work\",\"important\"]","2026-12-23T09:12:00+08:00"),
         ("inbox","LowEndTalk","noreply@lowendtalk.com","vip18@seemail.example","你关注的帖子有新回复","ServaRica FAT 8 的帖子有了新的回复，优惠截止到 12 月 27 日上午 9 点（北京时间），续费同价。",false,false,"[\"personal\"]","2026-12-23T08:05:00+08:00"),
@@ -96,20 +186,816 @@ fn init_db(conn: &Connection) {
         ("trash","广告","promo@spam.example","vip18@seemail.example","限时大促！！！","这是一封已被删除的广告邮件示例。",true,false,"[\"spam\"]","2026-12-20T09:00:00+08:00"),
     ];
     for (folder, from_name, from_addr, to, subject, body, read, starred, labels, ts) in seeds {
-        let snippet: String = body.chars().take(80).collect();
-        conn.execute(
-            &format!("INSERT INTO emails({COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
-            params![uuid::Uuid::new_v4().to_string(), folder, from_name, from_addr, to, subject, body, snippet, read as i64, starred as i64, labels, ts],
-        ).unwrap();
+        let e = Email {
+            id: uuid::Uuid::new_v4().to_string(), account_id: demo_id.into(), folder: folder.into(),
+            from_name: from_name.into(), from_addr: from_addr.into(), to_addr: to.into(),
+            subject: subject.into(), body: body.into(), html_body: String::new(),
+            attachments: serde_json::json!([]),
+            snippet: body.chars().take(80).collect(), is_read: read, is_starred: starred,
+            labels: serde_json::from_str(labels).unwrap(),
+            delivery_status: if folder == "sent" { "sent".into() } else if folder == "drafts" { "draft".into() } else { "received".into() },
+            delivery_error: String::new(), created_at: ts.into(),
+        };
+        insert_email(conn, &e);
     }
 }
 
+// ---------- 域名 ----------
+fn valid_domain(s: &str) -> bool {
+    let s = s.trim().trim_end_matches('.');
+    if s.len() < 4 || s.len() > 253 || !s.contains('.') { return false; }
+    s.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !label.starts_with('-') && !label.ends_with('-')
+    }) && s.rsplit('.').next().map(|t| t.chars().all(|c| c.is_ascii_alphabetic()) && t.len() >= 2).unwrap_or(false)
+}
+fn dns_records(domain: &str, selector: &str, pubkey_b64: &str) -> Vec<DnsRecord> {
+    let host = mail_hostname();
+    let spf = match std::env::var("MAIL_IP") {
+        Ok(ip) if !ip.is_empty() => format!("v=spf1 ip4:{ip} mx -all"),
+        _ => "v=spf1 mx -all".to_string(),
+    };
+    vec![
+        DnsRecord { rtype: "MX".into(), host: "@".into(), value: host.clone(), priority: Some(10), purpose: "收信：把投递到本域名的邮件指向本服务器".into() },
+        DnsRecord { rtype: "TXT".into(), host: "@".into(), value: spf, priority: None, purpose: "SPF：声明哪些服务器可代表本域名发信".into() },
+        DnsRecord { rtype: "TXT".into(), host: format!("{selector}._domainkey"), value: format!("v=DKIM1; k=rsa; p={pubkey_b64}"), priority: None, purpose: "DKIM 公钥：收件方用它验证发信签名".into() },
+        DnsRecord { rtype: "TXT".into(), host: "_dmarc".into(), value: format!("v=DMARC1; p=none; rua=mailto:dmarc@{domain}"), priority: None, purpose: "DMARC：SPF/DKIM 校验策略（先观察，后续可改 p=quarantine/reject）".into() },
+    ]
+}
+fn row_to_domain(r: &rusqlite::Row) -> rusqlite::Result<Domain> {
+    let name: String = r.get(1)?;
+    let selector: String = r.get(2)?;
+    let pubkey: String = r.get(3)?;
+    Ok(Domain {
+        records: dns_records(&name, &selector, &pubkey),
+        id: r.get(0)?, name, dkim_selector: selector, dkim_public_key: pubkey, created_at: r.get(4)?,
+    })
+}
+const DOMAIN_COLS: &str = "id,name,dkim_selector,dkim_public_key,created_at";
+
+async fn list_domains(State(db): State<Db>) -> Json<Vec<Domain>> {
+    let conn = db.lock().unwrap();
+    let mut stmt = conn.prepare(&format!("SELECT {DOMAIN_COLS} FROM domains ORDER BY created_at")).unwrap();
+    let rows = stmt.query_map([], row_to_domain).unwrap();
+    Json(rows.filter_map(|r| r.ok()).collect())
+}
+async fn create_domain(State(db): State<Db>, Json(req): Json<CreateDomainReq>) -> Result<Json<Domain>, ApiErr> {
+    let name = req.name.trim().trim_end_matches('.').to_lowercase();
+    if !valid_domain(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "域名格式不正确，示例：example.com"));
+    }
+    // 生成 DKIM RSA 2048 密钥对
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("生成 DKIM 密钥失败: {e}")))?;
+    let pub_key = RsaPublicKey::from(&priv_key);
+    let pub_der = pub_key.to_public_key_der()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("导出 DKIM 公钥失败: {e}")))?;
+    let pub_b64 = B64.encode(pub_der.as_bytes());
+    let priv_pem = priv_key.to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("导出 DKIM 私钥失败: {e}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let selector = "mail".to_string();
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO domains(id,name,dkim_selector,dkim_private_key,dkim_public_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id, name, selector, priv_pem.as_str(), pub_b64, now],
+        ).map_err(|_| err(StatusCode::CONFLICT, "该域名已添加"))?;
+    }
+    Ok(Json(Domain {
+        records: dns_records(&name, &selector, &pub_b64),
+        id, name, dkim_selector: selector, dkim_public_key: pub_b64, created_at: now,
+    }))
+}
+async fn delete_domain(State(db): State<Db>, Path(id): Path<String>) -> Result<StatusCode, ApiErr> {
+    let conn = db.lock().unwrap();
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM accounts WHERE domain_id=?1", params![id], |r| r.get(0)).unwrap_or(0);
+    if n > 0 {
+        return Err(err(StatusCode::CONFLICT, "该域名下还有邮箱账号，先删除账号再删域名"));
+    }
+    let changed = conn.execute("DELETE FROM domains WHERE id=?1", params![id]).unwrap();
+    if changed == 0 { return Err(err(StatusCode::NOT_FOUND, "域名不存在")); }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// DNS 验证：实际查询并与期望对比
+#[derive(Serialize)]
+struct VerifyItem {
+    #[serde(rename = "type")]
+    rtype: String,
+    host: String,
+    expected: String,
+    found: Vec<String>,
+    ok: bool,
+    note: String,
+}
+async fn verify_domain(State(db): State<Db>, Path(id): Path<String>) -> Result<Json<Vec<VerifyItem>>, ApiErr> {
+    let domain = {
+        let conn = db.lock().unwrap();
+        conn.query_row(&format!("SELECT {DOMAIN_COLS} FROM domains WHERE id=?1"), params![id], row_to_domain)
+            .map_err(|_| err(StatusCode::NOT_FOUND, "域名不存在"))?
+    };
+    let mut out = Vec::new();
+    for rec in &domain.records {
+        let fqdn = if rec.host == "@" { domain.name.clone() } else { format!("{}.{}", rec.host, domain.name) };
+        let (found, ok, note) = if rec.rtype == "MX" {
+            match dns_query(&fqdn, 15).await {
+                Ok(found) => {
+                    let ok = found.iter().any(|f| f.rsplit(' ').next().unwrap_or("").eq_ignore_ascii_case(&rec.value));
+                    let note = if ok { "已生效".into() }
+                        else if found.is_empty() { "未查到 MX 记录".into() }
+                        else { "查到 MX，但指向的不是本服务器".into() };
+                    (found, ok, note)
+                }
+                Err(e) => (vec![], false, format!("DNS 查询失败: {e}")),
+            }
+        } else {
+            match dns_query(&fqdn, 16).await {
+                Ok(found) => {
+                    let norm = |s: &str| s.replace(char::is_whitespace, "").to_lowercase();
+                    let ok = found.iter().any(|f| norm(f) == norm(&rec.value));
+                    let note = if ok { "已生效".into() }
+                        else if found.is_empty() { "未查到 TXT 记录".into() }
+                        else { "查到 TXT，但内容与期望不一致".into() };
+                    (found, ok, note)
+                }
+                Err(e) => (vec![], false, format!("DNS 查询失败: {e}")),
+            }
+        };
+        out.push(VerifyItem { rtype: rec.rtype.clone(), host: rec.host.clone(), expected: rec.value.clone(), found, ok, note });
+    }
+    Ok(Json(out))
+}
+
+// ---------- 账号 ----------
+fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: r.get(0)?, domain_id: r.get(1)?, address: r.get(2)?,
+        is_demo: r.get::<_, i64>(3)? != 0, created_at: r.get(4)?,
+    })
+}
+async fn list_accounts(State(db): State<Db>) -> Json<Vec<Account>> {
+    let conn = db.lock().unwrap();
+    let mut stmt = conn.prepare("SELECT id,domain_id,address,is_demo,created_at FROM accounts ORDER BY is_demo, created_at").unwrap();
+    let rows = stmt.query_map([], row_to_account).unwrap();
+    Json(rows.filter_map(|r| r.ok()).collect())
+}
+async fn create_account(State(db): State<Db>, Json(req): Json<CreateAccountReq>) -> Result<Json<Account>, ApiErr> {
+    let local = req.local_part.trim().to_lowercase();
+    if local.is_empty() || local.len() > 64
+        || !local.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
+        || local.starts_with('.') || local.ends_with('.') {
+        return Err(err(StatusCode::BAD_REQUEST, "邮箱前缀格式不正确"));
+    }
+    if req.password.len() < 6 {
+        return Err(err(StatusCode::BAD_REQUEST, "密码至少 6 位"));
+    }
+    let domain_name: String = {
+        let conn = db.lock().unwrap();
+        conn.query_row("SELECT name FROM domains WHERE id=?1", params![req.domain_id], |r| r.get(0))
+            .map_err(|_| err(StatusCode::NOT_FOUND, "域名不存在，先添加域名"))?
+    };
+    let address = format!("{local}@{domain_name}");
+    // argon2 哈希存储，不存明文
+    let salt = argon2::password_hash::SaltString::generate(&mut rand::rngs::OsRng);
+    let hash = argon2::Argon2::default()
+        .hash_password(req.password.as_bytes(), &salt)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("密码哈希失败: {e}")))?
+        .to_string();
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO accounts(id,domain_id,address,password_hash,is_demo,created_at) VALUES(?1,?2,?3,?4,0,?5)",
+            params![id, req.domain_id, address, hash, now],
+        ).map_err(|_| err(StatusCode::CONFLICT, "该邮箱账号已存在"))?;
+    }
+    Ok(Json(Account { id, domain_id: Some(req.domain_id), address, is_demo: false, created_at: now }))
+}
+async fn delete_account(State(db): State<Db>, Path(id): Path<String>) -> Result<StatusCode, ApiErr> {
+    let conn = db.lock().unwrap();
+    conn.execute("DELETE FROM emails WHERE account_id=?1", params![id]).unwrap();
+    let changed = conn.execute("DELETE FROM accounts WHERE id=?1", params![id]).unwrap();
+    if changed == 0 { return Err(err(StatusCode::NOT_FOUND, "账号不存在")); }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- MIME 解析（入站） ----------
+fn decode_qp(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'=' && i + 2 < data.len() {
+            let hex = std::str::from_utf8(&data[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) { out.push(v); i += 3; continue; }
+            if &data[i + 1..i + 2] == b"\n" { i += 2; continue; }
+            if &data[i + 1..i + 3] == b"\r\n" { i += 3; continue; }
+        }
+        out.push(data[i]); i += 1;
+    }
+    out
+}
+fn decode_body(data: &[u8], encoding: &str) -> Vec<u8> {
+    match encoding.to_lowercase().as_str() {
+        "base64" => {
+            let cleaned: Vec<u8> = data.iter().cloned().filter(|b| !b.is_ascii_whitespace()).collect();
+            B64.decode(&cleaned).unwrap_or_else(|_| data.to_vec())
+        }
+        "quoted-printable" => decode_qp(data),
+        _ => data.to_vec(),
+    }
+}
+/// 解码 RFC2047 encoded-word（=?utf-8?B?...?= / ?Q?），其余原样
+fn decode_header_value(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let parts: Vec<&str> = tail.splitn(5, '?').collect();
+        if parts.len() == 5 {
+            let charset = parts[1].to_lowercase();
+            let enc = parts[2].to_uppercase();
+            let text = parts[3];
+            let after = parts[4].strip_prefix('=').unwrap_or(parts[4]);
+            let bytes = if enc == "B" {
+                B64.decode(text).unwrap_or_default()
+            } else {
+                decode_qp(text.replace('_', " ").as_bytes())
+            };
+            let _ = charset; // 只按 UTF-8 解，足够常见场景
+            out.push_str(&String::from_utf8_lossy(&bytes));
+            rest = after;
+            // 相邻 encoded-word 之间的空白按 RFC 忽略
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with("=?") { rest = trimmed; }
+        } else {
+            out.push_str(tail);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+struct ParsedMail {
+    from_name: String,
+    from_addr: String,
+    subject: String,
+    text: String,
+    html: String,
+    attachments: Vec<serde_json::Value>,
+}
+fn split_headers(raw: &[u8]) -> (Vec<(String, String)>, &[u8]) {
+    // 找空行分隔头/体
+    let mut pos = None;
+    for i in 0..raw.len().saturating_sub(1) {
+        if &raw[i..i + 2] == b"\n\n" { pos = Some((i, i + 2)); break; }
+        if i + 3 < raw.len() && &raw[i..i + 4] == b"\r\n\r\n" { pos = Some((i, i + 4)); break; }
+    }
+    let (head, body) = match pos {
+        Some((a, b)) => (&raw[..a], &raw[b..]),
+        None => (raw, &[][..]),
+    };
+    let head_str = String::from_utf8_lossy(head);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head_str.lines() {
+        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+            let last = headers.last_mut().unwrap();
+            last.1.push(' ');
+            last.1.push_str(line.trim());
+        } else if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    (headers, body)
+}
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+fn param_of(value: &str, param: &str) -> Option<String> {
+    for part in value.split(';').skip(1) {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(param) {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+fn parse_part(headers: &[(String, String)], body: &[u8], out: &mut ParsedMail) {
+    let ctype = header(headers, "content-type").unwrap_or("text/plain").to_lowercase();
+    let encoding = header(headers, "content-transfer-encoding").unwrap_or("7bit");
+    let disposition = header(headers, "content-disposition").unwrap_or("").to_lowercase();
+    if ctype.starts_with("multipart/") {
+        if let Some(boundary) = param_of(header(headers, "content-type").unwrap_or(""), "boundary") {
+            let marker = format!("--{boundary}");
+            let text = String::from_utf8_lossy(body).to_string();
+            for chunk in text.split(&marker).skip(1) {
+                let chunk = chunk.trim_start_matches(['\r', '\n']);
+                if chunk.starts_with("--") { break; }
+                let (h, b) = split_headers(chunk.as_bytes());
+                parse_part(&h, b, out);
+            }
+        }
+        return;
+    }
+    let decoded = decode_body(body, encoding);
+    let filename = param_of(header(headers, "content-disposition").unwrap_or(""), "filename")
+        .or_else(|| param_of(header(headers, "content-type").unwrap_or(""), "name"));
+    if disposition.starts_with("attachment") || filename.is_some() {
+        out.attachments.push(serde_json::json!({
+            "filename": decode_header_value(&filename.unwrap_or_else(|| "unnamed".into())),
+            "content_type": ctype.split(';').next().unwrap_or("").trim(),
+            "size": decoded.len(),
+        }));
+        return;
+    }
+    if ctype.starts_with("text/html") {
+        if out.html.is_empty() { out.html = String::from_utf8_lossy(&decoded).to_string(); }
+    } else if ctype.starts_with("text/plain") || ctype.is_empty() {
+        if out.text.is_empty() { out.text = String::from_utf8_lossy(&decoded).to_string(); }
+    }
+}
+fn parse_mail(raw: &[u8]) -> ParsedMail {
+    let (headers, body) = split_headers(raw);
+    let from_raw = decode_header_value(header(&headers, "from").unwrap_or(""));
+    let (from_name, from_addr) = if let Some(lt) = from_raw.find('<') {
+        let name = from_raw[..lt].trim().trim_matches('"').to_string();
+        let addr = from_raw[lt + 1..].trim_end_matches('>').trim().to_string();
+        (if name.is_empty() { addr.clone() } else { name }, addr)
+    } else {
+        (from_raw.clone(), from_raw.clone())
+    };
+    let mut out = ParsedMail {
+        from_name, from_addr,
+        subject: decode_header_value(header(&headers, "subject").unwrap_or("")),
+        text: String::new(), html: String::new(), attachments: vec![],
+    };
+    parse_part(&headers, body, &mut out);
+    if out.text.trim().is_empty() && !out.html.is_empty() {
+        // 无纯文本时从 HTML 粗提取
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in out.html.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => { in_tag = false; text.push(' '); }
+                _ if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        out.text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    out
+}
+
+// ---------- DNS 查询（自写 DNS over TCP，查 MX/TXT） ----------
+// 不用 UDP：部分环境封 UDP 53；TCP 查询通用且免截断重试。
+fn dns_encode_name(name: &str, out: &mut Vec<u8>) {
+    for label in name.trim_end_matches('.').split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+}
+fn dns_read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut end = pos;
+    loop {
+        let len = *msg.get(pos)? as usize;
+        if len == 0 {
+            if !jumped { end = pos + 1; }
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            let ptr = ((len & 0x3F) << 8) | *msg.get(pos + 1)? as usize;
+            if !jumped { end = pos + 2; }
+            jumped = true;
+            pos = ptr;
+            continue;
+        }
+        let start = pos + 1;
+        let label = msg.get(start..start + len)?;
+        labels.push(String::from_utf8_lossy(label).to_string());
+        pos = start + len;
+    }
+    Some((labels.join("."), end))
+}
+/// qtype: 15=MX, 16=TXT。返回记录字符串列表（MX 为 "优先级 主机"，TXT 为拼接后的文本）
+async fn dns_query(name: &str, qtype: u16) -> Result<Vec<String>, String> {
+    let servers = std::env::var("DNS_SERVER").unwrap_or_else(|_| "8.8.4.4,9.9.9.9".into());
+    let mut last_err = String::new();
+    for server in servers.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match dns_query_one(server, name, qtype).await {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    // TCP 53 不通时回退 DNS over HTTPS（dns.google）
+    match dns_query_doh(name, qtype).await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("{last_err}; DoH 回退也失败: {e}")),
+    }
+}
+async fn dns_query_doh(name: &str, qtype: u16) -> Result<Vec<String>, String> {
+    let type_name = if qtype == 15 { "MX" } else { "TXT" };
+    let url = format!("https://dns.google/resolve?name={name}&type={type_name}");
+    let mut builder = reqwest::Client::builder();
+    // 仅本地沙箱代理 MITM 时需要；生产环境不要设置
+    if std::env::var("DOH_INSECURE").ok().as_deref() == Some("1") {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if let Ok(p) = reqwest::Proxy::all(&proxy) { builder = builder.proxy(p); }
+    }
+    let resp: serde_json::Value = builder.build().map_err(|e| e.to_string())?
+        .get(&url)
+        .header("accept", "application/dns-json")
+        .timeout(std::time::Duration::from_secs(8))
+        .send().await.map_err(|e| format!("{e} | source: {:?}", std::error::Error::source(&e)))?
+        .json().await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    if let Some(answers) = resp.get("Answer").and_then(|a| a.as_array()) {
+        for ans in answers {
+            if ans.get("type").and_then(|t| t.as_u64()) == Some(qtype as u64) {
+                if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
+                    // MX: "10 mail.example.com." -> "10 mail.example.com"；TXT: 去掉引号拼接
+                    let cleaned = data.trim().trim_end_matches('.').trim().replace("\" \"", "").replace('"', "").trim().to_string();
+                    out.push(cleaned);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+async fn dns_query_one(server: &str, name: &str, qtype: u16) -> Result<Vec<String>, String> {
+    let mut query = Vec::new();
+    query.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    dns_encode_name(name, &mut query);
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&[0x00, 0x01]); // IN
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::net::TcpStream::connect((server, 53)),
+    ).await.map_err(|_| format!("连接 DNS {server} 超时"))?
+     .map_err(|e| format!("连接 DNS {server} 失败: {e}"))?;
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    stream.write_all(&framed).await.map_err(|e| e.to_string())?;
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await.map_err(|e| format!("读取 DNS 响应失败: {e}"))?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    let mut msg = vec![0u8; resp_len];
+    stream.read_exact(&mut msg).await.map_err(|e| format!("读取 DNS 响应失败: {e}"))?;
+    if msg.len() < 12 { return Err("DNS 响应过短".into()); }
+    let rcode = msg[3] & 0x0F;
+    if rcode == 3 { return Ok(vec![]); } // NXDOMAIN = 无记录
+    if rcode != 0 { return Err(format!("DNS 返回错误码 {rcode}")); }
+    let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+    let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+    let mut pos = 12;
+    for _ in 0..qd {
+        let (_, next) = dns_read_name(&msg, pos).ok_or("DNS 响应解析失败")?;
+        pos = next + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        let (_, next) = dns_read_name(&msg, pos).ok_or("DNS 响应解析失败")?;
+        pos = next;
+        if pos + 10 > msg.len() { break; }
+        let rtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
+        let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
+        let rdata = pos + 10;
+        if rtype == qtype {
+            if qtype == 15 && rdlen >= 3 {
+                let pref = u16::from_be_bytes([msg[rdata], msg[rdata + 1]]);
+                if let Some((host, _)) = dns_read_name(&msg, rdata + 2) {
+                    out.push(format!("{pref} {host}"));
+                }
+            } else if qtype == 16 {
+                let mut text = String::new();
+                let mut p = rdata;
+                let end = (rdata + rdlen).min(msg.len());
+                while p < end {
+                    let l = msg[p] as usize;
+                    p += 1;
+                    let chunk = msg.get(p..(p + l).min(end)).unwrap_or(&[]);
+                    text.push_str(&String::from_utf8_lossy(chunk));
+                    p += l;
+                }
+                out.push(text);
+            }
+        }
+        pos = rdata + rdlen;
+    }
+    Ok(out)
+}
+
+// ---------- DKIM 签名（relaxed/relaxed, rsa-sha256） ----------
+fn dkim_relaxed_header(name: &str, value: &str) -> String {
+    let v: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}:{}", name.to_lowercase(), v.trim())
+}
+fn dkim_relaxed_body(body: &str) -> String {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized.split('\n').map(|l| {
+        l.split_whitespace().collect::<Vec<_>>().join(" ")
+    }).collect();
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) { lines.pop(); }
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
+}
+/// headers: 已按发送顺序的 (name, value)；body: 正文（CRLF 或 LF 均可）
+/// 返回完整的 DKIM-Signature 头行（不含结尾 CRLF）
+fn sign_dkim(domain: &str, selector: &str, priv_pem: &str, headers: &[(String, String)], body: &str) -> Result<String, String> {
+    let signed_names = ["from", "to", "subject", "date", "mime-version", "content-type"];
+    let body_hash = B64.encode(Sha256::digest(dkim_relaxed_body(body).as_bytes()));
+    let h_list = signed_names.join(":");
+    let dkim_value = format!(
+        "v=1; a=rsa-sha256; c=relaxed/relaxed; d={domain}; s={selector}; t={}; h={h_list}; bh={body_hash}; b=",
+        Utc::now().timestamp()
+    );
+    let mut to_sign = String::new();
+    for name in signed_names {
+        if let Some((_, v)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            to_sign.push_str(&dkim_relaxed_header(name, v));
+            to_sign.push_str("\r\n");
+        }
+    }
+    to_sign.push_str(&dkim_relaxed_header("dkim-signature", &dkim_value));
+    let priv_key = RsaPrivateKey::from_pkcs8_pem(priv_pem).map_err(|e| format!("DKIM 私钥解析失败: {e}"))?;
+    let hash = Sha256::digest(to_sign.as_bytes());
+    let sig = priv_key.sign(Pkcs1v15Sign::new::<Sha256>(), &hash)
+        .map_err(|e| format!("DKIM 签名失败: {e}"))?;
+    Ok(format!("DKIM-Signature: {dkim_value}{}", B64.encode(sig)))
+}
+
+// ---------- 发信：查 MX 直连投递 ----------
+fn encode_header_word(s: &str) -> String {
+    if s.is_ascii() { s.to_string() } else { format!("=?UTF-8?B?{}?=", B64.encode(s.as_bytes())) }
+}
+struct Outgoing {
+    from_addr: String,
+    to_addr: String,
+    subject: String,
+    body: String,
+    domain: Option<(String, String, String)>, // (domain, selector, priv_pem)
+}
+fn build_message(msg: &Outgoing) -> Result<String, String> {
+    let date = Utc::now().format("%a, %d %b %Y %H:%M:%S +0000").to_string();
+    let headers: Vec<(String, String)> = vec![
+        ("From".into(), msg.from_addr.clone()),
+        ("To".into(), msg.to_addr.clone()),
+        ("Subject".into(), encode_header_word(&msg.subject)),
+        ("Date".into(), date),
+        ("MIME-Version".into(), "1.0".into()),
+        ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+        ("Content-Transfer-Encoding".into(), "base64".into()),
+    ];
+    // 正文 base64 分行，避免长行/8bit 问题；DKIM bh 按此正文计算
+    let encoded = B64.encode(msg.body.as_bytes());
+    let mut body_b64 = String::new();
+    let mut rest = encoded.as_str();
+    while !rest.is_empty() {
+        let take = rest.len().min(76);
+        body_b64.push_str(&rest[..take]);
+        body_b64.push_str("\r\n");
+        rest = &rest[take..];
+    }
+    let mut out = String::new();
+    if let Some((domain, selector, priv_pem)) = &msg.domain {
+        out.push_str(&sign_dkim(domain, selector, priv_pem, &headers, &body_b64)?);
+        out.push_str("\r\n");
+    }
+    for (k, v) in &headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.push_str(&body_b64);
+    Ok(out)
+}
+async fn smtp_read_reply(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Result<(u16, String), String> {
+    let mut text = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.map_err(|e| format!("读取 SMTP 响应失败: {e}"))?;
+        if n == 0 { return Err("对方服务器关闭了连接".into()); }
+        text.push_str(&line);
+        let bytes = line.as_bytes();
+        // 多行响应：250-... 直到 250 空格
+        if bytes.len() >= 4 && bytes[3] == b' ' { break; }
+        if bytes.len() < 4 { break; }
+    }
+    let code: u16 = text.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Ok((code, text.trim().to_string()))
+}
+async fn deliver_to(host: &str, port: u16, msg: &Outgoing, raw: &str) -> Result<(), String> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::net::TcpStream::connect((host, port)),
+    ).await.map_err(|_| format!("连接 {host}:{port} 超时"))?
+     .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 220 { return Err(format!("对方拒绝连接: {text}")); }
+    macro_rules! cmd {
+        ($c:expr) => {
+            write_half.write_all($c.as_bytes()).await.map_err(|e| format!("发送 SMTP 命令失败: {e}"))?
+        };
+    }
+    cmd!(format!("EHLO {}\r\n", mail_hostname()));
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 250 { return Err(format!("EHLO 被拒: {text}")); }
+    cmd!(format!("MAIL FROM:<{}>\r\n", msg.from_addr));
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 250 { return Err(format!("MAIL FROM 被拒: {text}")); }
+    cmd!(format!("RCPT TO:<{}>\r\n", msg.to_addr));
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 250 && code != 251 { return Err(format!("RCPT TO 被拒: {text}")); }
+    cmd!("DATA\r\n");
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 354 { return Err(format!("DATA 被拒: {text}")); }
+    // dot-stuffing
+    let stuffed = raw.replace("\r\n.", "\r\n..");
+    write_half.write_all(stuffed.as_bytes()).await.map_err(|e| format!("发送邮件内容失败: {e}"))?;
+    if !stuffed.ends_with("\r\n") {
+        write_half.write_all(b"\r\n").await.ok();
+    }
+    write_half.write_all(b".\r\n").await.map_err(|e| format!("发送结束标记失败: {e}"))?;
+    let (code, text) = smtp_read_reply(&mut reader).await?;
+    if code != 250 { return Err(format!("对方未接受邮件: {text}")); }
+    let _ = write_half.write_all(b"QUIT\r\n").await;
+    Ok(())
+}
+async fn send_outgoing(msg: &Outgoing) -> Result<(), String> {
+    let raw = build_message(msg)?;
+    // 测试覆盖：SMTP_RELAY_HOST=host:port 时直投该地址（仅供本地测试，默认走真实 MX）
+    if let Ok(relay) = std::env::var("SMTP_RELAY_HOST") {
+        if !relay.is_empty() {
+            let (host, port) = match relay.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(25)),
+                None => (relay.clone(), 25),
+            };
+            return deliver_to(&host, port, msg, &raw).await;
+        }
+    }
+    let to_domain = msg.to_addr.rsplit('@').next().unwrap_or("").to_string();
+    if to_domain.is_empty() { return Err("收件人地址不正确".into()); }
+    let mut mx_hosts: Vec<(u16, String)> = match dns_query(&to_domain, 15).await {
+        Ok(records) if !records.is_empty() => records.iter().filter_map(|r| {
+            let (pref, host) = r.split_once(' ')?;
+            Some((pref.parse::<u16>().unwrap_or(0), host.to_string()))
+        }).collect(),
+        _ => vec![(0, to_domain.clone())], // 无 MX 时按 RFC 回退到域名本身
+    };
+    mx_hosts.sort();
+    let mut last_err = String::new();
+    for (_, host) in &mx_hosts {
+        match deliver_to(host, 25, msg, &raw).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("投递失败（已尝试 {} 个 MX）: {last_err}", mx_hosts.len()))
+}
+
+// ---------- SMTP 入站收信 ----------
+async fn handle_smtp_conn(db: Db, stream: tokio::net::TcpStream) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    macro_rules! reply {
+        ($s:expr) => { if write_half.write_all($s.as_bytes()).await.is_err() { return; } };
+    }
+    reply!(format!("220 {} ESMTP ready\r\n", mail_hostname()));
+    let mut mail_from = String::new();
+    let mut rcpts: Vec<(String, String)> = Vec::new(); // (account_id, address)
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => return,
+            _ => {}
+        }
+        let upper = line.trim_end().to_uppercase();
+        if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+            reply!(format!("250-{} Hello\r\n250-8BITMIME\r\n250 SIZE 26214400\r\n", mail_hostname()));
+        } else if upper.starts_with("MAIL FROM:") {
+            mail_from = extract_addr(&line);
+            rcpts.clear();
+            reply!("250 OK\r\n");
+        } else if upper.starts_with("RCPT TO:") {
+            let addr = extract_addr(&line).to_lowercase();
+            let account: Option<String> = {
+                let conn = db.lock().unwrap();
+                conn.query_row("SELECT id FROM accounts WHERE lower(address)=?1 AND is_demo=0", params![addr], |r| r.get(0)).ok()
+            };
+            match account {
+                Some(id) => { rcpts.push((id, addr)); reply!("250 OK\r\n"); }
+                None => reply!("550 No such user here\r\n"),
+            }
+        } else if upper == "DATA" {
+            if rcpts.is_empty() {
+                reply!("503 Need RCPT first\r\n");
+                continue;
+            }
+            reply!("354 End data with <CR><LF>.<CR><LF>\r\n");
+            let mut raw: Vec<u8> = Vec::new();
+            loop {
+                let mut l = Vec::new();
+                match reader.read_until(b'\n', &mut l).await {
+                    Ok(0) | Err(_) => return,
+                    _ => {}
+                }
+                if l == b".\r\n" || l == b".\n" { break; }
+                if l.starts_with(b"..") { l.remove(0); } // dot-unstuffing
+                raw.extend_from_slice(&l);
+                if raw.len() > 26_214_400 {
+                    reply!("552 Message too large\r\n");
+                    return;
+                }
+            }
+            let parsed = parse_mail(&raw);
+            {
+                let conn = db.lock().unwrap();
+                for (account_id, addr) in &rcpts {
+                    let e = Email {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        account_id: account_id.clone(),
+                        folder: "inbox".into(),
+                        from_name: if parsed.from_name.is_empty() { mail_from.clone() } else { parsed.from_name.clone() },
+                        from_addr: if parsed.from_addr.is_empty() { mail_from.clone() } else { parsed.from_addr.clone() },
+                        to_addr: addr.clone(),
+                        subject: parsed.subject.clone(),
+                        body: parsed.text.clone(),
+                        html_body: parsed.html.clone(),
+                        attachments: serde_json::Value::Array(parsed.attachments.clone()),
+                        snippet: parsed.text.chars().take(80).collect(),
+                        is_read: false, is_starred: false, labels: vec![],
+                        delivery_status: "received".into(), delivery_error: String::new(),
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    insert_email(&conn, &e);
+                }
+            }
+            reply!("250 OK: message accepted\r\n");
+            mail_from.clear();
+            rcpts.clear();
+        } else if upper == "RSET" {
+            mail_from.clear(); rcpts.clear();
+            reply!("250 OK\r\n");
+        } else if upper == "NOOP" {
+            reply!("250 OK\r\n");
+        } else if upper == "QUIT" {
+            reply!("221 Bye\r\n");
+            return;
+        } else if upper.starts_with("VRFY") || upper.starts_with("EXPN") {
+            reply!("252 Cannot verify\r\n");
+        } else {
+            reply!("502 Command not implemented\r\n");
+        }
+    }
+}
+fn extract_addr(line: &str) -> String {
+    if let (Some(a), Some(b)) = (line.find('<'), line.find('>')) {
+        if b > a { return line[a + 1..b].trim().to_string(); }
+    }
+    line.split(':').nth(1).unwrap_or("").trim().to_string()
+}
+async fn run_smtp_server(db: Db) {
+    let port: u16 = std::env::var("SMTP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(25);
+    let bind = std::env::var("SMTP_BIND").unwrap_or_else(|_| "0.0.0.0".into());
+    match tokio::net::TcpListener::bind((bind.as_str(), port)).await {
+        Ok(listener) => {
+            println!("smtp inbound listening on {bind}:{port}");
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let db = db.clone();
+                        tokio::spawn(handle_smtp_conn(db, stream));
+                    }
+                    Err(e) => eprintln!("smtp accept error: {e}"),
+                }
+            }
+        }
+        Err(e) => eprintln!("smtp inbound bind {bind}:{port} failed: {e}（收信不可用，API 照常）"),
+    }
+}
+
+// ---------- 邮件 API ----------
 async fn health() -> Json<serde_json::Value> { Json(serde_json::json!({"ok": true})) }
 
 async fn list_emails(State(db): State<Db>, Query(q): Query<ListQuery>) -> Json<Vec<Email>> {
     let conn = db.lock().unwrap();
     let mut sql = format!("SELECT {COLS} FROM emails WHERE 1=1");
     let mut args: Vec<String> = vec![];
+    if let Some(a) = &q.account_id { sql += " AND account_id=?"; args.push(a.clone()); }
     if q.starred == Some(true) {
         sql += " AND is_starred=1 AND folder NOT IN ('trash','spam')";
     } else if let Some(f) = &q.folder {
@@ -128,30 +1014,68 @@ async fn list_emails(State(db): State<Db>, Query(q): Query<ListQuery>) -> Json<V
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), row_to_email).unwrap();
     Json(rows.filter_map(|r| r.ok()).collect())
 }
-
 async fn get_email(State(db): State<Db>, Path(id): Path<String>) -> Result<Json<Email>, StatusCode> {
     let conn = db.lock().unwrap();
     conn.query_row(&format!("SELECT {COLS} FROM emails WHERE id=?1"), params![id], row_to_email)
         .map(Json).map_err(|_| StatusCode::NOT_FOUND)
 }
-
-async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Json<Email> {
-    let folder = if req.draft { "drafts" } else { "sent" };
-    let snippet: String = req.body.chars().take(80).collect();
-    let email = Email {
-        id: uuid::Uuid::new_v4().to_string(), folder: folder.into(),
-        from_name: "我".into(), from_addr: "vip18@seemail.example".into(),
-        to_addr: req.to_addr, subject: req.subject, body: req.body, snippet,
+async fn compose(State(db): State<Db>, Json(req): Json<ComposeReq>) -> Result<Json<Email>, ApiErr> {
+    // 发件账号：指定则用它，否则用第一个非演示账号，再否则演示账号
+    let (account_id, from_addr, domain_info) = {
+        let conn = db.lock().unwrap();
+        let row: Option<(String, String, Option<String>)> = match &req.from_account_id {
+            Some(id) => conn.query_row(
+                "SELECT id,address,domain_id FROM accounts WHERE id=?1", params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok(),
+            None => conn.query_row(
+                "SELECT id,address,domain_id FROM accounts ORDER BY is_demo, created_at LIMIT 1", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok(),
+        };
+        let (account_id, from_addr, domain_id) = row
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "没有可用的发件账号，先在设置里添加域名和邮箱账号"))?;
+        let domain_info = domain_id.and_then(|did| {
+            conn.query_row(
+                "SELECT name,dkim_selector,dkim_private_key FROM domains WHERE id=?1", params![did],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok()
+        });
+        (account_id, from_addr, domain_info)
+    };
+    let mut email = Email {
+        id: uuid::Uuid::new_v4().to_string(),
+        account_id,
+        folder: if req.draft { "drafts".into() } else { "sent".into() },
+        from_name: "我".into(),
+        from_addr: from_addr.clone(),
+        to_addr: req.to_addr.clone(),
+        subject: req.subject.clone(),
+        body: req.body.clone(),
+        html_body: String::new(),
+        attachments: serde_json::json!([]),
+        snippet: req.body.chars().take(80).collect(),
         is_read: true, is_starred: false, labels: vec![],
+        delivery_status: if req.draft { "draft".into() } else { "sent".into() },
+        delivery_error: String::new(),
         created_at: Utc::now().to_rfc3339(),
     };
-    let conn = db.lock().unwrap();
-    conn.execute(&format!("INSERT INTO emails({COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
-        params![email.id, email.folder, email.from_name, email.from_addr, email.to_addr, email.subject,
-                email.body, email.snippet, 1, 0, "[]", email.created_at]).unwrap();
-    Json(email)
+    if !req.draft {
+        let outgoing = Outgoing {
+            from_addr, to_addr: req.to_addr, subject: req.subject, body: req.body,
+            domain: domain_info,
+        };
+        match send_outgoing(&outgoing).await {
+            Ok(()) => {}
+            Err(e) => {
+                email.delivery_status = "failed".into();
+                email.delivery_error = e;
+            }
+        }
+    }
+    {
+        let conn = db.lock().unwrap();
+        insert_email(&conn, &email);
+    }
+    Ok(Json(email))
 }
-
 async fn patch_email(State(db): State<Db>, Path(id): Path<String>, Json(req): Json<PatchReq>) -> Result<Json<Email>, StatusCode> {
     let conn = db.lock().unwrap();
     if let Some(v) = req.is_read { conn.execute("UPDATE emails SET is_read=?1 WHERE id=?2", params![v as i64, id]).unwrap(); }
@@ -160,10 +1084,8 @@ async fn patch_email(State(db): State<Db>, Path(id): Path<String>, Json(req): Js
     conn.query_row(&format!("SELECT {COLS} FROM emails WHERE id=?1"), params![id], row_to_email)
         .map(Json).map_err(|_| StatusCode::NOT_FOUND)
 }
-
 async fn delete_email(State(db): State<Db>, Path(id): Path<String>) -> StatusCode {
     let conn = db.lock().unwrap();
-    // 已在已删除里则彻底删除，否则移入已删除
     let folder: Result<String, _> = conn.query_row("SELECT folder FROM emails WHERE id=?1", params![id], |r| r.get(0));
     match folder {
         Ok(f) if f == "trash" => { conn.execute("DELETE FROM emails WHERE id=?1", params![id]).unwrap(); }
@@ -172,26 +1094,28 @@ async fn delete_email(State(db): State<Db>, Path(id): Path<String>) -> StatusCod
     }
     StatusCode::NO_CONTENT
 }
-
-async fn folders(State(db): State<Db>) -> Json<Vec<FolderInfo>> {
+async fn folders(State(db): State<Db>, Query(q): Query<AccountQuery>) -> Json<Vec<FolderInfo>> {
     let conn = db.lock().unwrap();
+    let account = q.account_id.unwrap_or_default();
     let defs = [("inbox","收件箱"),("starred","星标邮件"),("drafts","草稿箱"),("sent","已发送"),("archive","已归档"),("snoozed","稍后提醒"),("trash","已删除"),("spam","垃圾邮件")];
     Json(defs.iter().map(|(k, n)| {
         let (count, unread): (i64, i64) = if *k == "starred" {
-            conn.query_row("SELECT COUNT(*), COALESCE(SUM(is_read=0),0) FROM emails WHERE is_starred=1 AND folder NOT IN ('trash','spam')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            conn.query_row("SELECT COUNT(*), COALESCE(SUM(is_read=0),0) FROM emails WHERE is_starred=1 AND folder NOT IN ('trash','spam') AND (?1='' OR account_id=?1)", params![account], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
         } else {
-            conn.query_row("SELECT COUNT(*), COALESCE(SUM(is_read=0),0) FROM emails WHERE folder=?1", params![k], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            conn.query_row("SELECT COUNT(*), COALESCE(SUM(is_read=0),0) FROM emails WHERE folder=?1 AND (?2='' OR account_id=?2)", params![k, account], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
         };
         FolderInfo { key: k.to_string(), name: n.to_string(), count, unread }
     }).collect())
 }
-
-async fn labels(State(db): State<Db>) -> Json<Vec<LabelInfo>> {
+async fn labels(State(db): State<Db>, Query(q): Query<AccountQuery>) -> Json<Vec<LabelInfo>> {
     let conn = db.lock().unwrap();
+    let account = q.account_id.unwrap_or_default();
     let mut stmt = conn.prepare("SELECT key,name,color FROM labels").unwrap();
     let base: Vec<(String,String,String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(|r| r.ok()).collect();
     Json(base.into_iter().map(|(k, n, c)| {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM emails WHERE labels LIKE ?1", params![format!("%\"{k}\"%")], |r| r.get(0)).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM emails WHERE labels LIKE ?1 AND (?2='' OR account_id=?2)",
+            params![format!("%\"{k}\"%"), account], |r| r.get(0)).unwrap();
         LabelInfo { key: k, name: n, color: c, count }
     }).collect())
 }
@@ -202,9 +1126,16 @@ async fn main() {
     let conn = Connection::open(&db_path).expect("open sqlite");
     init_db(&conn);
     let db: Db = Arc::new(Mutex::new(conn));
+    // SMTP 入站与 API 同进程
+    tokio::spawn(run_smtp_server(db.clone()));
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
     let app = Router::new()
         .route("/api/health", get(health))
+        .route("/api/domains", get(list_domains).post(create_domain))
+        .route("/api/domains/{id}", axum::routing::delete(delete_domain))
+        .route("/api/domains/{id}/verify", axum::routing::post(verify_domain))
+        .route("/api/accounts", get(list_accounts).post(create_account))
+        .route("/api/accounts/{id}", axum::routing::delete(delete_account))
         .route("/api/emails", get(list_emails).post(compose))
         .route("/api/emails/{id}", get(get_email).patch(patch_email).delete(delete_email))
         .route("/api/folders", get(folders))

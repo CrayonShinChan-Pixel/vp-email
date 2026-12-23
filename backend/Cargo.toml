@@ -1,6 +1,6 @@
 [package]
 name = "mail-backend"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -12,3 +12,14 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["clock"] }
 uuid = { version = "1", features = ["v4"] }
+# DKIM: RSA 2048 密钥生成 + PKCS#1 v1.5 / SHA-256 签名（签名逻辑自写，见 sign_dkim）
+rsa = { version = "0.9", features = ["pem"] }
+pkcs8 = { version = "0.10", features = ["pem"] }
+sha2 = { version = "0.10", features = ["oid"] }
+base64 = "0.22"
+rand = "0.8"
+# 账号密码哈希
+argon2 = "0.5"
+# DNS 查询自写（TCP），无额外依赖
+# DNS over HTTPS 回退（TCP 53 不通时）
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }

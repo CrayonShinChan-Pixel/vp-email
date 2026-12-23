@@ -1,9 +1,9 @@
-# 冰美式邮箱系统（本地版）
+# 冰美式邮箱系统
 
-三栏布局的邮箱系统代码项目：左导航（文件夹/标签）、中邮件列表、右邮件详情。
-本地邮件数据，**不接真实 SMTP/IMAP**，发送的邮件存入「已发送」，草稿存入「草稿箱」。
+三栏布局的邮箱系统：可自助添加域名、开域名邮箱，**真收信、真发信**（类似 seek.li 的形态）。
+左导航（文件夹/标签）、中邮件列表、右邮件详情，移动端已适配。
 
-## 技术栈
+## 架构
 
 - 前端：Next.js App Router + TypeScript + Tailwind CSS v4 + shadcn/ui
   - 组件为 **shadcn 的 Base UI 基础语法版本**（`components.json` 中 `"style": "base-nova"`，
@@ -12,18 +12,28 @@
     （`shadcn init -b base` + `shadcn add ...`）生成的 Base UI 风格组件，
     不是 MCP 生成的。生成后如需增删组件，继续用 `npx shadcn@latest add <组件>` 即可，
     会自动保持 Base UI 语法。
-- 后端：Rust + Axum，REST API
-- 数据库：SQLite（rusqlite，bundled），首次启动自动建表并写入种子邮件
+- 后端：Rust + Axum，REST API，单文件 `backend/src/main.rs`，同进程包含：
+  - **SMTP 入站服务器**（自写最小协议实现：EHLO/MAIL FROM/RCPT TO/DATA/RSET/QUIT，
+    多收件人、8BITMIME、SIZE；RCPT 校验账号存在，不存在回 550 拒收）
+  - **MIME 解析**（自写：encoded-word 头解码、multipart、base64/QP 正文、
+    HTML 正文、附件元信息保存文件名/类型/大小，附件内容不落盘）
+  - **发信**：查收件域名 MX、直连对方 25 端口投递（自写 SMTP client），
+    用发件域名 DKIM 私钥签名（自写 relaxed/relaxed、rsa-sha256）
+  - **DKIM 密钥**：添加域名时自动生成 RSA 2048（selector `mail`），私钥存 SQLite
+  - **DNS 查询**（自写 DNS over TCP 查 MX/TXT，TCP 不通时回退 DoH dns.google）
+  - 账号密码 argon2 哈希存储
+- 数据库：SQLite（rusqlite，bundled），首次启动自动建表并写入种子邮件；
+  旧库自动迁移补列。种子数据归在演示账号 `vip18@seemail.example` 名下，
+  可在设置里删除该账号（连同其邮件）。
 
 ## 启动
 
 需要：Node.js + pnpm、Rust（cargo）。
 
 ```bash
-# 1. 后端（默认 http://127.0.0.1:8787，数据库文件 backend/mail.db）
+# 1. 后端（API http://127.0.0.1:8787，SMTP 入站默认 25 端口，数据库 backend/mail.db）
 cd backend
-cargo run
-# 可选环境变量：PORT=8787 DATABASE_PATH=mail.db
+MAIL_HOSTNAME=mail.yourdomain.com cargo run --release
 
 # 2. 前端（新开终端，默认 http://localhost:3000）
 cd frontend
@@ -31,20 +41,53 @@ pnpm install
 pnpm dev
 ```
 
-前端 API 地址默认 `http://127.0.0.1:8787`，可用 `frontend/.env.local` 覆盖：
+前端 API 地址默认 `http://127.0.0.1:8787`，可用 `frontend/.env.local` 覆盖
+（`NEXT_PUBLIC_API_BASE`，见 `.env.example`）。
 
-```
-NEXT_PUBLIC_API_BASE=http://127.0.0.1:8787
-```
+### 环境变量（后端）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | `8787` | API 端口 |
+| `DATABASE_PATH` | `mail.db` | SQLite 文件 |
+| `SMTP_PORT` | `25` | SMTP 入站端口（本地测试可设 `2525`） |
+| `SMTP_BIND` | `0.0.0.0` | SMTP 入站监听地址 |
+| `MAIL_HOSTNAME` | `mail.localhost` | 本服务器邮件主机名，MX 记录指向它，部署时设为真实主机名 |
+| `MAIL_IP` | 空 | 设置后 SPF 记录带 `ip4:<该IP>` |
+| `DNS_SERVER` | `8.8.4.4,9.9.9.9` | DNS 查询服务器（TCP 53） |
+| `SMTP_RELAY_HOST` | 空 | **仅供本地测试**：`host:port`，发信直投该地址而不是查 MX；生产不要设置 |
+| `DOH_INSECURE` | 空 | `1` 时 DoH 回退不校验证书（仅沙箱代理 MITM 时需要，生产不要设置） |
+
+## 使用流程（真邮箱）
+
+1. 界面左上角齿轮（设置）→ 添加域名，如 `example.com`。
+2. 按界面给出的清单去 DNS 服务商添加 4 条记录（每条可一键复制值）：
+   - `MX @ → mail.yourdomain.com`（优先级 10）——收信
+   - `TXT @ → v=spf1 mx -all`——SPF
+   - `TXT mail._domainkey → v=DKIM1; k=rsa; p=...`——DKIM 公钥
+   - `TXT _dmarc → v=DMARC1; p=none; rua=mailto:dmarc@example.com`——DMARC
+   另外 `mail.yourdomain.com` 本身需要一条 A 记录指向服务器 IP。
+3. 点「验证解析」，界面实际查 DNS 并逐条显示是否生效。
+4. 在该域名下创建邮箱账号（如 `parker@example.com` + 密码）。
+5. 左上角账号切换器切到该账号：收件箱收真邮件，写邮件可选发件人真发信
+   （DKIM 签名；发送失败会记录原因并在界面显示，不会假装成功）。
+
+注意：真发信要求服务器能直连外网 25 端口且 IP 信誉干净（PTR 反解、未进黑名单），
+否则会被对方拒收或进垃圾箱——这是部署环境问题，代码按直连 MX 实现。
 
 ## 功能
 
+- 域名管理：添加/删除、DKIM 密钥自动生成、DNS 记录清单一键复制、验证解析（真实查询）
+- 账号管理：域名下创建/删除邮箱账号，argon2 密码哈希；账号切换，邮件按账号隔离
+- 真收信：SMTP 入站，MIME 解析（主题/发件人/纯文本+HTML/附件元信息）
+- 真发信：查 MX 直连投递 + DKIM 签名，失败原因可见
 - 文件夹：收件箱 / 星标邮件 / 草稿箱 / 已发送 / 已归档 / 稍后提醒 / 已删除 / 垃圾邮件（带未读数）
 - 标签：个人 / 垃圾邮件 / 工作 / 已存档 / 重要（彩色圆点，点击筛选）
 - 邮件列表：全部/未读切换、搜索（发件人/主题/内容）、筛选菜单、刷新
-- 邮件详情：星标、标为已读/未读、归档/移回收件箱、删除（已删除里再删为彻底删除）
-- 写邮件弹窗：发送（进已发送）/ 存草稿（进草稿箱）
-- 深色模式：左上角月亮图标切换（next-themes），导航栏可收起
+- 邮件详情：星标、标为已读/未读、归档/移回收件箱、删除（已删除里再删为彻底删除）、
+  附件列表、发送失败原因
+- 写邮件弹窗：可选发件账号，发送（真投递）/ 存草稿
+- 深色模式：左上角月亮图标切换（next-themes），导航栏可收起，移动端抽屉+全屏详情
 - 空文件夹显示「这里暂时空着」，未选邮件时右栏显示信封空状态
 
 ## API
@@ -52,23 +95,37 @@ NEXT_PUBLIC_API_BASE=http://127.0.0.1:8787
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/emails?folder=&label=&starred=&unread=&q=` | 邮件列表（筛选/搜索） |
+| GET/POST | `/api/domains` | 域名列表（含 DNS 记录清单）/ 添加域名 `{name}` |
+| DELETE | `/api/domains/{id}` | 删除域名（域名下有账号时拒绝） |
+| POST | `/api/domains/{id}/verify` | 实际查 DNS，逐条返回期望/查到/是否生效 |
+| GET/POST | `/api/accounts` | 账号列表 / 创建账号 `{domain_id, local_part, password}` |
+| DELETE | `/api/accounts/{id}` | 删除账号（连同其邮件） |
+| GET | `/api/emails?account_id=&folder=&label=&starred=&unread=&q=` | 邮件列表（筛选/搜索） |
 | GET | `/api/emails/{id}` | 邮件详情 |
-| POST | `/api/emails` | 写邮件 `{to_addr, subject, body, draft}` |
+| POST | `/api/emails` | 写邮件 `{from_account_id?, to_addr, subject, body, draft}`；非草稿真投递，结果看 `delivery_status`/`delivery_error` |
 | PATCH | `/api/emails/{id}` | `{is_read?, is_starred?, folder?}` |
 | DELETE | `/api/emails/{id}` | 移入已删除；在已删除中则彻底删除 |
-| GET | `/api/folders` | 文件夹列表（含计数/未读数） |
-| GET | `/api/labels` | 标签列表（含计数） |
+| GET | `/api/folders?account_id=` | 文件夹列表（含计数/未读数） |
+| GET | `/api/labels?account_id=` | 标签列表（含计数） |
+
+## 未实现
+
+- **IMAP 未实现**：目前只能用网页版收发。后续接法：后端加 IMAP 服务（如基于
+  `imap-codec` 自写，或把存储层换成 Stalwart/Mailcow 这类现成邮件服务器再对接），
+  账号密码已是 argon2 哈希，可直接用于 IMAP LOGIN 校验。
+- SMTP 入站无 STARTTLS、无垃圾过滤（SPF/DKIM 校验、灰名单等未做），
+  附件只存元信息不存内容；发信只支持纯文本正文、无附件发送。
+- 无登录鉴权：界面/API 默认可信环境使用，公网部署前需加认证。
 
 ## 结构
 
 ```
 mail-system/
-├── backend/            # Rust + Axum + SQLite
+├── backend/            # Rust + Axum + SQLite + SMTP 收发
 │   ├── Cargo.toml
-│   └── src/main.rs     # 全部后端：建表、种子数据、REST API
+│   └── src/main.rs     # 全部后端：建表/迁移、域名/账号、DNS、DKIM、SMTP、REST API
 └── frontend/           # Next.js + shadcn/ui (Base UI)
-    ├── app/page.tsx    # 三栏邮箱界面
+    ├── app/page.tsx    # 三栏邮箱界面 + 域名/账号设置弹窗
     ├── components/ui/  # shadcn Base UI 组件
     └── lib/api.ts      # 后端 API 客户端
 ```

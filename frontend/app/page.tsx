@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTheme } from "next-themes";
-import { Archive, ArchiveRestore, ChevronDown, ChevronLeft, ArrowLeft, Clock, Copy, File, Inbox, Mail, MailOpen, Menu, Moon, MoreHorizontal, PenLine, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronLeft, ArrowLeft, Clock, Copy, File, Globe, Inbox, Mail, MailOpen, Menu, Moon, MoreHorizontal, Paperclip, PenLine, Plus, RefreshCw, Search, Send, Settings, SlidersHorizontal, Star, Sun, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -12,7 +12,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { api, type Email, type FolderInfo, type LabelInfo } from "@/lib/api";
+import { api, type Account, type Domain, type Email, type FolderInfo, type LabelInfo, type VerifyItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const ICONS: Record<string, React.ReactNode> = {
@@ -43,16 +43,33 @@ export default function MailPage(){
   const [composeOpen,setComposeOpen]=useState(false);
   const [drawerOpen,setDrawerOpen]=useState(false);
   const [form,setForm]=useState({to_addr:"",subject:"",body:""});
+  const [accounts,setAccounts]=useState<Account[]>([]);
+  const [accountId,setAccountId]=useState<string>("");
+  const [domains,setDomains]=useState<Domain[]>([]);
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [newDomain,setNewDomain]=useState("");
+  const [newLocal,setNewLocal]=useState("");
+  const [newPassword,setNewPassword]=useState("");
+  const [newAccountDomain,setNewAccountDomain]=useState("");
+  const [verifyResults,setVerifyResults]=useState<Record<string,VerifyItem[]>>({});
+  const [settingsMsg,setSettingsMsg]=useState("");
+  const [copied,setCopied]=useState("");
+  const currentAccount=accounts.find(a=>a.id===accountId);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
-  const refreshMeta=useCallback(async()=>{try{const[f,l]=await Promise.all([api.folders(),api.labels()]);setFolders(f);setLabels(l);setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}},[]);
-  const load=useCallback(async()=>{setLoading(true);try{setEmails(await api.emails({folder:view.type==="folder"&&view.key!=="starred"?view.key:undefined,starred:view.key==="starred",label:view.type==="label"?view.key:undefined,unread:tab==="unread",q:query||undefined}));setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}setLoading(false);},[view,tab,query]);
+  const refreshMeta=useCallback(async()=>{try{const[f,l,acc,dom]=await Promise.all([api.folders(accountId||undefined),api.labels(accountId||undefined),api.accounts(),api.domains()]);setFolders(f);setLabels(l);setAccounts(acc);setDomains(dom);setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}},[accountId]);
+  const load=useCallback(async()=>{setLoading(true);try{setEmails(await api.emails({account_id:accountId||undefined,folder:view.type==="folder"&&view.key!=="starred"?view.key:undefined,starred:view.key==="starred",label:view.type==="label"?view.key:undefined,unread:tab==="unread",q:query||undefined}));setError("");}catch{setError("连不上后端，请先启动 Rust 服务（见 README）");}setLoading(false);},[view,tab,query,accountId]);
   useEffect(()=>{refreshMeta();},[refreshMeta]);
+  useEffect(()=>{if(!accountId&&accounts.length>0){setAccountId((accounts.find(a=>!a.is_demo)??accounts[0]).id);}},[accounts,accountId]);
   useEffect(()=>{const t=setTimeout(load,query?300:0);return()=>clearTimeout(t);},[load,query]);
   const labelMap=useMemo(()=>Object.fromEntries(labels.map(l=>[l.key,l])),[labels]);
   async function act(fn:()=>Promise<unknown>){await fn();await Promise.all([load(),refreshMeta()]);}
   async function openEmail(e:Email){setSelected(e);if(!e.is_read){const u=await api.patch(e.id,{is_read:true}).catch(()=>e);setSelected(u);setEmails(xs=>xs.map(x=>x.id===e.id?u:x));refreshMeta();}}
-  async function submitCompose(draft:boolean){await api.compose({...form,draft});setComposeOpen(false);setForm({to_addr:"",subject:"",body:""});await Promise.all([load(),refreshMeta()]);}
+  async function submitCompose(draft:boolean){try{const sent=await api.compose({...form,draft,from_account_id:accountId||undefined});setComposeOpen(false);setForm({to_addr:"",subject:"",body:""});await Promise.all([load(),refreshMeta()]);if(sent.delivery_status==="failed")setError(`发送失败：${sent.delivery_error}（已存入已发送，可查看详情）`);}catch(e){setError(e instanceof Error?e.message:"发送失败");}}
+  async function copyText(text:string,key:string){await navigator.clipboard?.writeText(text);setCopied(key);setTimeout(()=>setCopied(""),1500);}
+  async function addDomain(){try{const d=await api.createDomain(newDomain.trim());setNewDomain("");setSettingsMsg(`域名 ${d.name} 已添加，按下方清单去 DNS 服务商添加解析记录，然后点「验证解析」。`);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"添加域名失败");}}
+  async function addAccount(){try{const a=await api.createAccount({domain_id:newAccountDomain||domains[0]?.id||"",local_part:newLocal.trim(),password:newPassword});setNewLocal("");setNewPassword("");setSettingsMsg(`邮箱账号 ${a.address} 已创建，可以收发信了。`);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"创建账号失败");}}
+  async function verifyDomain(id:string){setSettingsMsg("正在查 DNS…");try{const r=await api.verifyDomain(id);setVerifyResults(v=>({...v,[id]:r}));setSettingsMsg(r.every(x=>x.ok)?"全部解析已生效，可以正常收发信了。":"还有记录未生效，解析生效需要时间，稍后再验证。");}catch(e){setSettingsMsg(e instanceof Error?e.message:"验证失败");}}
 
   const navContent=(mobile:boolean)=>{
     const isCollapsed=mobile?false:collapsed;
@@ -64,19 +81,22 @@ export default function MailPage(){
         {!isCollapsed&&<span className="font-semibold">冰美式</span>}
         <div className="ml-auto flex">
           <Button variant="ghost" size="icon-sm" aria-label="切换主题" onClick={()=>setTheme(resolvedTheme==="dark"?"light":"dark")}>{resolvedTheme==="dark"?<Sun className="size-4"/>:<Moon className="size-4"/>}</Button>
-          <Button variant="ghost" size="icon-sm" aria-label="设置"><Settings className="size-4"/></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="设置" onClick={()=>{setDrawerOpen(false);setSettingsOpen(true);}}><Settings className="size-4"/></Button>
         </div>
       </div>
       {!isCollapsed&&(
         <div className="flex items-center gap-1 px-3 pt-3">
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="flex-1 justify-start"><Mail className="size-3.5"/> vip18@seemail.example<ChevronDown className="ml-auto size-3.5"/></Button>}/>
+            <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="min-w-0 flex-1 justify-start"><Mail className="size-3.5 shrink-0"/><span className="truncate">{currentAccount?.address??"暂无账号"}</span><ChevronDown className="ml-auto size-3.5 shrink-0"/></Button>}/>
             <DropdownMenuContent>
-              <DropdownMenuItem>vip18@seemail.example</DropdownMenuItem>
-              <DropdownMenuItem disabled>添加账号（本地演示版暂不支持）</DropdownMenuItem>
+              {accounts.map(a=>(
+                <DropdownMenuItem key={a.id} onClick={()=>{setAccountId(a.id);setSelected(null);setDrawerOpen(false);}}>
+                  {a.id===accountId&&<Check className="size-3.5"/>}{a.address}{a.is_demo&&<span className="text-xs text-muted-foreground">演示</span>}
+                </DropdownMenuItem>))}
+              <DropdownMenuItem onClick={()=>{setDrawerOpen(false);setSettingsOpen(true);}}><Plus className="size-3.5"/>添加域名 / 邮箱账号</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button variant="outline" size="icon-sm" aria-label="复制邮箱地址" onClick={()=>navigator.clipboard?.writeText("vip18@seemail.example")}><Copy className="size-3.5"/></Button>
+          <Button variant="outline" size="icon-sm" aria-label="复制邮箱地址" onClick={()=>currentAccount&&copyText(currentAccount.address,"account")}>{copied==="account"?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}</Button>
         </div>)}
       <div className="px-3 pt-3"><Button className="w-full" onClick={()=>{setDrawerOpen(false);setComposeOpen(true);}}><PenLine className="size-4"/>{!isCollapsed&&"写邮件"}</Button></div>
       <ScrollArea className="flex-1 px-2 py-3">
@@ -195,7 +215,10 @@ export default function MailPage(){
             <span className="text-xs text-muted-foreground">{new Date(selected.created_at).toLocaleString("zh-CN")}</span>
           </div>
           <Separator className="my-5"/>
+          {selected.delivery_status==="failed"&&<p className="mb-4 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">发送失败：{selected.delivery_error}</p>}
           <div className="text-sm leading-7 whitespace-pre-wrap">{selected.body}</div>
+          {selected.attachments.length>0&&<div className="mt-5 space-y-1">{selected.attachments.map((a,i)=>(
+            <p key={i} className="flex items-center gap-2 text-sm text-muted-foreground"><Paperclip className="size-4"/>{a.filename}<span className="text-xs">({Math.max(1,Math.round(a.size/1024))} KB)</span></p>))}</div>}
         </div></ScrollArea></>)}
     </main>
 
@@ -203,6 +226,10 @@ export default function MailPage(){
       <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader><DialogTitle>写邮件</DialogTitle></DialogHeader>
         <div className="space-y-3">
+          <label className="block text-xs text-muted-foreground">发件人
+            <select className="mt-1 h-9 w-full rounded-md border bg-background px-2 text-sm text-foreground" value={accountId} onChange={e=>setAccountId(e.target.value)}>
+              {accounts.map(a=><option key={a.id} value={a.id}>{a.address}{a.is_demo?"（演示）":""}</option>)}
+            </select></label>
           <Input placeholder="收件人" value={form.to_addr} onChange={e=>setForm({...form,to_addr:e.target.value})}/>
           <Input placeholder="主题" value={form.subject} onChange={e=>setForm({...form,subject:e.target.value})}/>
           <Textarea placeholder="正文…" rows={10} value={form.body} onChange={e=>setForm({...form,body:e.target.value})}/>
@@ -211,6 +238,75 @@ export default function MailPage(){
           <Button variant="outline" onClick={()=>submitCompose(true)}>存草稿</Button>
           <Button onClick={()=>submitCompose(false)}><Send className="size-4"/>发送</Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader><DialogTitle>域名与邮箱账号</DialogTitle></DialogHeader>
+        <div className="space-y-6">
+          {settingsMsg&&<p className="rounded-md bg-muted px-3 py-2 text-sm">{settingsMsg}</p>}
+          <section>
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Globe className="size-4"/>添加域名</h3>
+            <div className="flex gap-2">
+              <Input placeholder="example.com" value={newDomain} onChange={e=>setNewDomain(e.target.value)}/>
+              <Button onClick={addDomain} disabled={!newDomain.trim()}><Plus className="size-4"/>添加</Button>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">添加后自动生成 DKIM 密钥，并给出要去 DNS 服务商添加的解析记录。</p>
+          </section>
+          {domains.map(d=>(
+            <section key={d.id} className="rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{d.name}</span>
+                <Button size="sm" variant="outline" onClick={()=>verifyDomain(d.id)}>验证解析</Button>
+                <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={async()=>{try{await api.deleteDomain(d.id);await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}><Trash2 className="size-4"/>删除域名</Button>
+              </div>
+              <div className="mt-3 space-y-2">
+                {d.records.map((r,i)=>{
+                  const v=verifyResults[d.id]?.[i];
+                  const key=`${d.id}-${i}`;
+                  return (
+                  <div key={i} className="rounded-md bg-muted/60 px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">{r.type}</Badge>
+                      <span className="font-mono">{r.host}</span>
+                      {r.priority!=null&&<span className="text-muted-foreground">优先级 {r.priority}</span>}
+                      {v&&<span className={v.ok?"text-green-600":"text-destructive"}>{v.ok?"已生效":v.note}</span>}
+                      <Button size="sm" variant="ghost" className="ml-auto h-6 px-2" onClick={()=>copyText(r.value,key)}>
+                        {copied===key?<Check className="size-3.5"/>:<Copy className="size-3.5"/>}复制值</Button>
+                    </div>
+                    <p className="mt-1 font-mono break-all">{r.value}</p>
+                    <p className="mt-0.5 text-muted-foreground">{r.purpose}</p>
+                    {v&&!v.ok&&v.found.length>0&&<p className="mt-0.5 break-all text-muted-foreground">当前查到：{v.found.join("；")}</p>}
+                  </div>);})}
+              </div>
+            </section>))}
+          <section>
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Mail className="size-4"/>创建邮箱账号</h3>
+            {domains.length===0?<p className="text-sm text-muted-foreground">先添加域名，才能创建域名邮箱。</p>:(
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="flex flex-1 items-center gap-1">
+                <Input placeholder="前缀，如 parker" value={newLocal} onChange={e=>setNewLocal(e.target.value)}/>
+                <span className="text-sm text-muted-foreground">@</span>
+                <select className="h-9 rounded-md border bg-background px-2 text-sm" value={newAccountDomain||domains[0].id} onChange={e=>setNewAccountDomain(e.target.value)}>
+                  {domains.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+              </div>
+              <Input type="password" placeholder="密码（至少 6 位）" value={newPassword} onChange={e=>setNewPassword(e.target.value)} className="sm:w-44"/>
+              <Button onClick={addAccount} disabled={!newLocal.trim()||newPassword.length<6}><Plus className="size-4"/>创建</Button>
+            </div>)}
+          </section>
+          <section>
+            <h3 className="mb-2 text-sm font-semibold">已有账号</h3>
+            <div className="space-y-1">
+              {accounts.map(a=>(
+                <div key={a.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+                  <span className="flex-1 truncate">{a.address}{a.is_demo&&<span className="ml-2 text-xs text-muted-foreground">演示账号（种子数据）</span>}</span>
+                  <Button size="sm" variant="ghost" className="text-destructive" onClick={async()=>{try{await api.deleteAccount(a.id);if(accountId===a.id)setAccountId("");await refreshMeta();}catch(e){setSettingsMsg(e instanceof Error?e.message:"删除失败");}}}>
+                    <X className="size-4"/>删除</Button>
+                </div>))}
+            </div>
+          </section>
+        </div>
       </DialogContent>
     </Dialog>
   </div>);
